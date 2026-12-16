@@ -536,7 +536,7 @@ class HMC:
         kind = "ferrite" if await ferrite.detect(self.http, url) else "hercules"
         if kind == "hercules" and not token:
             return web.json_response({"error": "Give the API token of the Support Element, or check its address: "
-                                               "only a Ferrite SE has no token, and none answered there"}, status=400)
+                                               "no Ferrite SE answered there"}, status=400)
         # Check the definition before saving it.
         probe = make_link(self, {"id": "probe", "name": "", "url": url, "token": token, "kind": kind})
         await probe.refresh()

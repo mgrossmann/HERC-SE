@@ -7,7 +7,9 @@ It starts an HMC of its own (a temporary configuration, a free port), defines
 the SE at the address, and operates the CPC through the HMC's API: activate,
 messages, console command, display, stop and start, load, power-on reset, the
 integrated consoles, deactivate.  Use a CPC made for tests: the CPC must not be
-activated, and the test loads its operating system and ends it again."""
+activated, and the test loads its operating system and ends it again.
+
+FERRITE_SE_TOKEN in the environment is the SE's API token, if it has one."""
 
 import asyncio
 import os
@@ -77,8 +79,13 @@ async def main(url):
 async def run(url, admin, ops):
     st, r = await admin.call("POST", "/api/se-definitions", {"url": "http://127.0.0.1:1", "token": ""})
     check("no SE and no token: refused", st == 400, r)
-    st, r = await admin.call("POST", "/api/se-definitions", {"url": url, "token": ""})
-    check("Add Object Definition without a token", st == 200 and r.get("cpc"), r)
+    token = os.environ.get("FERRITE_SE_TOKEN", "")
+    if token:
+        for what, bad in (("no token", ""), ("a wrong token", "0" * 64)):
+            st, r = await admin.call("POST", "/api/se-definitions", {"url": url, "token": bad})
+            check(f"{what}: refused, with the reason", st == 400 and "API token" in r["error"], (st, r))
+    st, r = await admin.call("POST", "/api/se-definitions", {"url": url, "token": token})
+    check("Add Object Definition", st == 200 and r.get("cpc"), r)
     if st != 200:
         return
     name = r["cpc"]

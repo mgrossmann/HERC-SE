@@ -13,12 +13,14 @@ Where the two differ:
   outcomes become the "cpctask" and "load" events the interface waits for.
 - The operating system's console is the CPC's integrated 3215: its lines are
   the Operating System Messages, and the Integrated ASCII Console.
-- The SE has no API token; it listens on the loopback address by default."""
+- The SE takes its API token as HERC-SE's does (Ferrite's D248); an SE from
+  before that has none, and the definition's token is left blank."""
 
 import asyncio
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -222,17 +224,42 @@ class FerriteSELink(SELink):
 
     # ------------------------------------------------------------ requests
 
+    def headers(self, user: str = "") -> dict:
+        h = {"Authorization": f"Bearer {self.d['token']}"} if self.d.get("token") else {}
+        if user:
+            h["Ferrite-Acting-User"] = self.acting_user(user)
+        return h
+
+    def _refused_token(self) -> Refused:
+        # Not 401: to the browser that says its own logon to the HMC has ended.
+        return Refused(502, "The Support Element refused the API token" if self.d.get("token") else
+                       "The Support Element needs its API token (the file se.token in the CPC's directory)")
+
+    @asynccontextmanager
+    async def _socket(self, path: str, user: str = ""):
+        """A WebSocket of the SE's API."""
+        try:
+            ws = await self.hmc.http.ws_connect(re.sub(r"^http", "ws", self.base) + V1 + path,
+                                                headers=self.headers(user), heartbeat=30)
+        except aiohttp.WSServerHandshakeError as e:
+            if e.status == 401:
+                raise self._refused_token()
+            raise
+        async with ws:
+            yield ws
+
     async def call(self, method: str, path: str, user: str = "", body=None, params=None, optional=False):
         """An operation of the SE's API: its JSON.  Raises Refused with the
         problem's text; with optional, None for what is not found."""
-        headers = {"Ferrite-Acting-User": self.acting_user(user)} if user else {}
-        async with self.hmc.http.request(method, self.base + V1 + path, headers=headers, json=body, params=params,
+        async with self.hmc.http.request(method, self.base + V1 + path, headers=self.headers(user), json=body, params=params,
                                          timeout=aiohttp.ClientTimeout(total=30)) as r:
             text = await r.text()
         try:
             data = json.loads(text) if text else None
         except ValueError:
             data = text
+        if r.status == 401:
+            raise self._refused_token()
         if r.status == 404 and optional:
             return None
         if r.status >= 300:
@@ -568,8 +595,7 @@ class FerriteSELink(SELink):
     # -------------------------------------------------------------- events
 
     async def stream(self):
-        url = re.sub(r"^http", "ws", self.base) + V1 + "/events"
-        async with self.hmc.http.ws_connect(url, heartbeat=30) as ws:
+        async with self._socket("/events") as ws:
             sub = {"type": "subscribe", "topics": TOPICS}
             if self.instance:
                 sub.update(instance=self.instance, since=self.seen)     # what was missed, or a gap
@@ -665,8 +691,7 @@ class FerriteSELink(SELink):
         menu of the CPC, or the first free display."""
         if not self.cpc.get("tn3270"):
             raise Refused(409, "the CPC is not activated, or has no TN3270 server")
-        url = re.sub(r"^http", "ws", self.base) + f"{V1}{self._cpc}/tn3270"
-        async with self.hmc.http.ws_connect(url, headers={"Ferrite-Acting-User": self.acting_user(user)}, heartbeat=30) as up:
+        async with self._socket(self._cpc + "/tn3270", user) as up:
             tel = TelnetConsole(0, "3270", "")
             tel.reader = tel.writer = _WebSocketStream(up)
             await ws.send_json({"type": "connected", "interface": "TN3270", "device": "of the CPC's choice"})
@@ -685,8 +710,7 @@ class FerriteSELink(SELink):
     async def _console_line(self, ws, user):
         """The integrated 3215: the lines it has printed, then each new one."""
         device = await self._integrated_console()
-        url = re.sub(r"^http", "ws", self.base) + V1 + "/events"
-        async with self.hmc.http.ws_connect(url, heartbeat=30) as up:
+        async with self._socket("/events") as up:
             await up.send_json({"type": "subscribe", "topics": ["console"]})
             await asyncio.wait_for(up.receive(), 10)    # subscribed: what follows is not lost
             await ws.send_json({"type": "connected", "interface": "Integrated console", "device": device})

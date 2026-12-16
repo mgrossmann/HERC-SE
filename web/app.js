@@ -6563,8 +6563,8 @@ function addObject() {
   const win = WM.create({
     title: "Add Object Definition", width: 560, height: 300, icon: ICONS.addobj,
     content: (c) => c.append(
-      h("p", {}, "Define a CPC by the address of its Support Element. A HERC-SE Support Element shows its API token under Console Actions > SE API Token; a Ferrite SE has none: leave the token blank."),
-      h("div", { class: "form" }, ...field("SE address", url, ""), ...field("API token", token, "(HERC-SE only)"), ...field("Name (optional)", name)),
+      h("p", {}, "Define a CPC by the address of its Support Element. A HERC-SE Support Element shows its API token under Console Actions > SE API Token; a Ferrite SE keeps it in the file se.token of the CPC's directory (leave it blank for a Ferrite SE that has none)."),
+      h("div", { class: "form" }, ...field("SE address", url, ""), ...field("API token", token), ...field("Name (optional)", name)),
       err, h("div", { style: { flex: 1 } }),
       h("div", { class: "buttons right" }, h("button", { class: "default", onclick: go }, "Add"), h("button", { onclick: () => win.close() }, "Cancel"))),
   });

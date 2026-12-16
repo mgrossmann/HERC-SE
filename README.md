@@ -85,8 +85,7 @@ or with `AmbientCapabilities=CAP_NET_ADMIN` in a systemd unit.
 
    ![Change Object Definition](screenshots/53-change-object.png)
    The HMC also takes the Support Element of a **Ferrite** CPC (an S/370 emulator;
-   `ferrite se`, by default `http://127.0.0.1:9950`): leave the API token blank,
-   see [Ferrite CPCs](#ferrite-cpcs).
+   `ferrite se`, by default `http://127.0.0.1:9950`), see [Ferrite CPCs](#ferrite-cpcs).
 4. Define images on the SE or the HMC: Task List → **Operational
    Customization**, select the CPC, then **New Image Profile**. The notebook has
    pages for Processor (CPs, architecture), Storage, Load (address, load
@@ -571,12 +570,17 @@ address. The HMC translates its tasks to Ferrite's SE API (`/api/v1`).
   and Mount Media, image profiles, the IOCDS and OSA tasks, Stop on CP Address
   Match, scheduled operations, backups, and the storage and tape subsystems. These
   tasks answer that they are not available.
-* A Ferrite SE has **no authentication**, and listens on the loopback address unless
-  its `cpc.toml` says otherwise. For an SE on another host, use an SSH port forward
+* **API token**: a Ferrite SE makes its token at its first start and keeps it in the
+  file `se.token` of the CPC's directory. `ferrite se --new-token` replaces it; give
+  the HMC the new one with Change Object Definition. A Ferrite version without
+  tokens is open to whoever reaches its port: leave the API token blank.
+* A Ferrite SE listens on the loopback address unless its `cpc.toml` says otherwise,
+  and has no TLS. For an SE on another host, use an SSH port forward
   (`ssh -N -L 19950:127.0.0.1:9950 user@host`).
 
 `examples/ferrite-test/e2e.py` tests the HMC with a Ferrite SE. It activates, loads
-and deactivates the CPC, so give it one made for tests.
+and deactivates the CPC, so give it one made for tests. Set `FERRITE_SE_TOKEN` to the
+SE's API token.
 
 ## User IDs and roles
 
