@@ -97,7 +97,7 @@ function handleEvent(ev) {
 function cpcStatus(cpc) {
   if (cpc.se && cpc.se.reachable === false) return "No communication";
   const st = cpc.images.map((i) => i.status);
-  if (st.some((s) => s === "Disabled wait" || s === "Check stopped")) return "Exceptions";
+  if (st.some((s) => ["Disabled wait", "Check stopped", "Status check"].includes(s))) return "Exceptions";
   if (st.some((s) => s === "Operating")) return "Operating";
   return "Not operating";
 }
@@ -186,7 +186,7 @@ function objStatus(o) {
 }
 // Statuses an object can have, for the Acceptable Status settings.  Transient
 // states (activating, loading...) never count as exceptions.
-const IMAGE_STATUSES = ["Operating", "Not operating", "Not activated", "Stopped CPs", "Disabled wait", "Check stopped"];
+const IMAGE_STATUSES = ["Operating", "Not operating", "Not activated", "Stopped CPs", "Disabled wait", "Check stopped", "Status check"];
 const CPC_STATUSES = ["Operating", "Not operating", "Exceptions", "No communication"];
 const CP_STATUSES = ["Operating", "Stopped", "Not operating"];
 const CHPID_STATUSES = ["Operating", "Stopped", "Not activated"];
@@ -212,7 +212,7 @@ function unreadOs(o) { return expandImages([o]).reduce((n, x) => n + (S.osUnread
 const DEFAULT_COLORS = { good: "#00ff00", bad: "#ff0000", hw: "#0000ff", os: "#00ffff" };
 const STATUS_COLORS = {
   "Not operating": "#ff0000", "Not activated": "#ff0000", "Exceptions": "#ff0000", "No communication": "#ff0000",
-  "Stopped CPs": "#ffff00", "Stopped": "#ffff00", "Disabled wait": "#ff00ff", "Check stopped": "#ff00ff",
+  "Stopped CPs": "#ffff00", "Stopped": "#ffff00", "Disabled wait": "#ff00ff", "Check stopped": "#ff00ff", "Status check": "#ff00ff",
 };
 // Gray patterns, for consoles set to show patterns instead of colours.
 const GRAY = {
@@ -1122,6 +1122,7 @@ function singleObject(sel) {
     const se = o.cpc.se;
     if (!se?.id) { showError(`The Support Element of ${o.cpc.name} is not known.`, "Single Object Operations"); continue; }
     if (!se.reachable) { showError(`There is no communication with the Support Element of ${o.cpc.name}.`, "Single Object Operations"); continue; }
+    if (se.kind === "ferrite") { showError(`The Support Element of ${o.cpc.name} is a Ferrite SE, which has no workplace of its own: use the HMC's tasks.`, "Single Object Operations"); continue; }
     if (sooWindows.has(se.id)) { WM.restore(sooWindows.get(se.id)); continue; }
     const frame = h("iframe", { class: "soo-frame", src: `${ROOT}/soo/${encodeURIComponent(se.id)}/`, title: `${o.cpc.name} Support Element` });
     const win = WM.create({
@@ -1770,7 +1771,7 @@ function imageDetails(o) {
     procs.replaceChildren(h("table", { class: "details" },
       h("tr", {}, h("th", {}, "CP"), h("th", {}, "State"), h("th", {}, "Utilization")),
       Object.entries(im.cpus || {}).map(([cp, v]) => h("tr", {}, h("td", {}, cp), h("td", {}, v.state),
-        h("td", {}, h("div", { class: "bar sunken" }, h("div", { style: { width: v.util + "%" } }), h("span", {}, v.util + "%")))))));
+        h("td", {}, h("div", { class: "bar sunken" }, h("div", { style: { width: (v.util || 0) + "%" } }), h("span", {}, v.util == null ? "-" : v.util + "%")))))));
   };
   const listener = (ev) => { if (ev.type === "status" && evCpcId(ev) + "/" + ev.image === key) fill(); };
   const nb = notebook([{ title: "Instance Information", tab: "Instance", el: inst }, { title: "Processors", tab: "Processors", el: procs },
@@ -1792,7 +1793,7 @@ function cpDetails(o) {
     const cur = im ? { kind: "cp", cpc, image: im, cp: o.cp } : o;
     const pt = PTYPES.find((x) => x[1] === o.cp.slice(0, 2));
     inst.replaceChildren(kv([["CP", o.cp], ["Processor type", pt ? `${pt[0]} (${pt[2]})` : o.cp.slice(0, 2)], ["CPU address", o.cp.slice(2)], ["Image", `${o.cpc.name}.${o.image.name}`], ["Status", objStatus(cur)],
-      ["Utilization", v ? v.util + "%" : "-"], ["Target CP for PSW display", im?.target_cpu === o.cp.slice(2) ? "Yes" : "No"]]));
+      ["Utilization", v && v.util != null ? v.util + "%" : "-"], ["Target CP for PSW display", im?.target_cpu === o.cp.slice(2) ? "Yes" : "No"]]));
   };
   const listener = (ev) => { if (ev.type === "status" && evCpcId(ev) + "/" + ev.image === imgKey(o)) fill(); };
   const nb = notebook([{ title: "CP Information", tab: "Instance", el: inst }, { title: "Acceptable Status", tab: "Acceptable Status", el: acceptablePage(o) }]);
@@ -3190,12 +3191,12 @@ async function systemInfo(sel) {
       { title: "System", tab: "System", el: kv([["CPC name", r.cpc.name], ["Machine type", r.cpc.type], ["Model", r.cpc.model],
         ["Serial number", r.cpc.serial], ["Support Element", r.se.name], ["Console version", r.se.version],
         ["Images defined", String(r.images.length)], ["Active images: processors", String(cps)], ["Active images: storage", stor + " MB"]]) },
-      { title: "Processor Emulation", tab: "Hercules", el: h("pre", { class: "mono sunken", style: { background: "#fff", padding: "6px", margin: 0, userSelect: "text", whiteSpace: "pre-wrap" } }, r.hercules.join("\n")) },
+      { title: "Processor Emulation", tab: cpc.se?.kind === "ferrite" ? "Ferrite" : "Hercules", el: h("pre", { class: "mono sunken", style: { background: "#fff", padding: "6px", margin: 0, userSelect: "text", whiteSpace: "pre-wrap" } }, r.hercules.join("\n")) },
       { title: "Host Hardware", tab: "Host", el: kv([["Operating system", r.host.system], ["Architecture", r.host.machine],
         ["Processor", r.host.processor || "-"], ["Processors (cores)", String(r.host.processors)],
         ["Memory", r.host.memory ? `${gb(r.host.memory)} (${gb(r.host.memory_free)} available)` : "-"],
         ["Load average", r.host.load.map((x) => x.toFixed(2)).join("  ")], ["Up", r.host.uptime ? up(r.host.uptime) : "-"],
-        ["Data disk", `${gb(r.disk.free)} free of ${gb(r.disk.total)}`]]) },
+        ["Data disk", r.disk.total ? `${gb(r.disk.free)} free of ${gb(r.disk.total)}` : "-"]]) },
       { title: "Images", tab: "Images", el: h("div", { class: "listbox sunken" }, h("table", { class: "details" },
         h("thead", {}, h("tr", {}, ...["Image", "Status", "Mode", "Architecture", "Processors", "Storage", "Devices", "CHPIDs"].map((t) => h("th", {}, t)))),
         h("tbody", {}, ...r.images.map((i) => h("tr", {}, h("td", {}, i.name), h("td", {}, i.status), h("td", {}, i.mode), h("td", {}, i.archmode),
@@ -3412,7 +3413,7 @@ function activityDetails(cpcIn) {
         h("td", {}, `${(i.mips || 0).toFixed(1)} MIPS, ${i.sios || 0} SIO/s`),
         h("td", { title: pk && pk.from ? `Since ${pk.from}` : "" }, pk ? `${pk.mips.toFixed(1)} MIPS, ${pk.sios} SIO/s` : "")));
       if (p.cps) for (const [cp, v] of Object.entries(i.cpus || {})) {
-        const cu = v.state === "stopped" ? 0 : v.util;
+        const cu = v.state === "stopped" ? 0 : v.util || 0;
         rows.push(h("tr", {}, h("td", { style: { paddingLeft: "18px" } }, `${cp} (${v.state})`), h("td", {}, actBar(cu, null, false, p.proc_threshold && cu >= p.proc_threshold)), h("td", {}), h("td", {})));
       }
     }
@@ -5159,6 +5160,7 @@ function newProfile(sel) {
 }
 
 async function profileWindow(cpc, name, isNew) {
+  if (cpc.se?.kind === "ferrite") return showError(`${cpc.name} has no image profiles: a Ferrite CPC runs one image in basic mode. Its processors and storage are in the CPC's cpc.toml.`, "Customize Activation Profiles");
   let prof = {
     description: "", archmode: "z/Arch", mainsize: 1024, numcpu: 1, cpumodel: cpc.type || "3906", lparnum: "01", ostailor: "LINUX",
     devices: ["# devnum devtype arguments", "# 0120 3390 /path/to/disk.cckd", "# 0009 3215-C / noprompt"],
@@ -6106,7 +6108,7 @@ async function viewConsoleInfo() {
       h("div", { class: "listbox sunken" }, h("table", { class: "details" },
         h("thead", {}, h("tr", {}, ...["Name", "CPC", "Address", "Status", "Code level"].map((x) => h("th", {}, x)))),
         h("tbody", {}, ...(i.support_elements.length ? i.support_elements.map((s) => h("tr", {}, h("td", {}, s.name), h("td", {}, s.cpc), h("td", {}, s.url),
-          h("td", {}, s.communicating ? "Communicating" : "No communication"), h("td", {}, s.version ? `HERC-SE ${s.version}` : "-")))
+          h("td", {}, s.communicating ? "Communicating" : "No communication"), h("td", {}, s.version || "-")))
           : [h("tr", {}, h("td", { colspan: 5 }, "None defined."))]))))] : [];
   const win = WM.create({
     title: T, width: 620, height: i.hercules ? 520 : 480, icon: ICONS.consoleInfo,
@@ -6561,8 +6563,8 @@ function addObject() {
   const win = WM.create({
     title: "Add Object Definition", width: 560, height: 300, icon: ICONS.addobj,
     content: (c) => c.append(
-      h("p", {}, "Define a CPC by the address of its Support Element. The SE's API token is shown on the SE under Console Actions > SE API Token."),
-      h("div", { class: "form" }, ...field("SE address", url, ""), ...field("API token", token), ...field("Name (optional)", name)),
+      h("p", {}, "Define a CPC by the address of its Support Element. A HERC-SE Support Element shows its API token under Console Actions > SE API Token; a Ferrite SE has none: leave the token blank."),
+      h("div", { class: "form" }, ...field("SE address", url, ""), ...field("API token", token, "(HERC-SE only)"), ...field("Name (optional)", name)),
       err, h("div", { style: { flex: 1 } }),
       h("div", { class: "buttons right" }, h("button", { class: "default", onclick: go }, "Add"), h("button", { onclick: () => win.close() }, "Cancel"))),
   });

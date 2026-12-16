@@ -84,6 +84,9 @@ or with `AmbientCapabilities=CAP_NET_ADMIN` in a systemd unit.
    stays in its groups.
 
    ![Change Object Definition](screenshots/53-change-object.png)
+   The HMC also takes the Support Element of a **Ferrite** CPC (an S/370 emulator;
+   `ferrite se`, by default `http://127.0.0.1:9950`): leave the API token blank,
+   see [Ferrite CPCs](#ferrite-cpcs).
 4. Define images on the SE or the HMC: Task List → **Operational
    Customization**, select the CPC, then **New Image Profile**. The notebook has
    pages for Processor (CPs, architecture), Storage, Load (address, load
@@ -545,6 +548,35 @@ report no operating system name, type or level, and Load needs a load address
 (the HMC does not keep the last one used).
 
 ![Customize API Settings](screenshots/94-customize-api-settings.png)
+
+## Ferrite CPCs
+
+An HMC can manage CPCs of Ferrite, an S/370 emulator with a Support Element of its
+own, beside those of HERC-SE. Add Object Definition recognizes a Ferrite SE by its
+address. The HMC translates its tasks to Ferrite's SE API (`/api/v1`).
+
+* **The CPC** runs in basic mode: it has one image, named as the CPC, and Activate
+  and Deactivate of the image are those of the CPC. Deactivate and Power-on Reset
+  end a running system after the HMC's own confirmation.
+* **Available**: Activate, Deactivate, Power-on Reset, Load, Start / Stop (All and
+  one CP), PSW Restart, Interrupt, Reset Normal / Clear, Store Status, Display of
+  registers and storage, Details, System Information, Hardware Messages, MIPS,
+  the list of reset profiles and the assigned one.
+* **Operating System Messages** and the **Integrated ASCII Console** are the CPC's
+  integrated 3215 console. The **Integrated 3270 Console** is a session with the
+  CPC's TN3270 server, through the SE.
+* **Load** with the load profile's own address loads by that profile, with its
+  script; another address loads from that device. An S/370 has no load parameter.
+* **Not available**: Single Object Operations (a Ferrite SE has no workplace), media
+  and Mount Media, image profiles, the IOCDS and OSA tasks, Stop on CP Address
+  Match, scheduled operations, backups, and the storage and tape subsystems. These
+  tasks answer that they are not available.
+* A Ferrite SE has **no authentication**, and listens on the loopback address unless
+  its `cpc.toml` says otherwise. For an SE on another host, use an SSH port forward
+  (`ssh -N -L 19950:127.0.0.1:9950 user@host`).
+
+`examples/ferrite-test/e2e.py` tests the HMC with a Ferrite SE. It activates, loads
+and deactivates the CPC, so give it one made for tests.
 
 ## User IDs and roles
 
