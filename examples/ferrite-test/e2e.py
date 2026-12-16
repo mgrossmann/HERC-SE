@@ -6,12 +6,15 @@
 It starts an HMC of its own (a temporary configuration, a free port), defines
 the SE at the address, and operates the CPC through the HMC's API: activate,
 messages, console command, display, stop and start, load, power-on reset, the
-integrated consoles, deactivate.  Use a CPC made for tests: the CPC must not be
+integrated consoles, the media library and a mount, the profiles and their
+export, backup and restore, deactivate.  Its files and profiles are named E2E
+and deleted again.  Use a CPC made for tests: the CPC must not be
 activated, and the test loads its operating system and ends it again.
 
 FERRITE_SE_TOKEN in the environment is the SE's API token, if it has one."""
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -163,6 +166,8 @@ async def run(url, admin, ops):
     st, r = await ops.call("GET", "/api/console-info")
     check("console information names Ferrite", r["support_elements"][0]["version"].startswith("Ferrite "), r)
 
+    await files(P, I, admin, ops)
+
     # consoles
     async with ops.s.ws_connect(f"{ops.base}{I}/console/ascii") as con:
         first = await asyncio.wait_for(con.receive_json(), 5)
@@ -198,6 +203,12 @@ async def run(url, admin, ops):
     check("a load from a device that is not there fails, with the reason", ev and ev["ok"] is False and "FFF" in str(ev["text"]), ev)
     ev = await load({"address": prof["load"]["address"], "clear": True, "loadparm": "X"})
     check("a load parameter is refused", ev["ok"] is None, ev)
+    ev = await load({"address": "FFF", "clear": True, "save": True})
+    st, r = await ops.call("GET", f"{I}/profile")
+    check("Save these values", r["load"]["address"] == "FFF" and r["load"]["clear"], r["load"])
+    ev = await load({"address": prof["load"]["address"], "clear": prof["load"]["clear"], "save": True, "timeout": 60})
+    st, r = await ops.call("GET", f"{I}/profile")
+    check("and the values of before", r["load"] == prof["load"] and ev["ok"], (r["load"], ev))
     ev = await load({"address": prof["load"]["address"].zfill(4), "clear": True, "timeout": 60})
     check("Load", ev and ev["ok"], ev)
 
@@ -205,7 +216,7 @@ async def run(url, admin, ops):
     ev = await task("power_on_reset", {"profile": "default"})
     check("Power-on reset with a system up", ev and ev["ok"], ev)
     check("the CPC is not operating after it", await until(lambda: _is(status(), "Not operating")), await status())
-    for method, path in (("GET", f"{P}/media"), ("GET", f"{P}/iocds"), ("GET", f"{P}/sioc"), ("GET", f"{I}/osa/00/config"),
+    for method, path in (("GET", f"{P}/iocds"), ("GET", f"{P}/media/x/ins"), ("GET", f"{P}/schedule"), ("GET", f"{I}/osa/00/config"),
                          ("POST", f"{I}/actions/hercules_command")):
         st, r = await ops.call(method, path, {} if method == "POST" else None)
         check(f"not served: {path[len(P):]}", st == 501 and "error" in r, (st, r))
@@ -215,7 +226,133 @@ async def run(url, admin, ops):
     check("no messages of an inactive CPC, and no error", st == 200, r)
     st, r = await ops.call("POST", f"{I}/actions/os_command", {"text": "x"})
     check("a command to an inactive CPC is refused", st == 409, (st, r))
+    service = User(ops.base)
+    await service.call("POST", "/api/logon", {"user": "SERVICE", "password": "SERVMODE"})
+    try:
+        await backups(P, ops, service)
+    finally:
+        await service.s.close()
     listener.cancel()
+
+
+async def files(P, I, admin, ops):
+    """Media library, mount, profiles, profile data, analyzer."""
+    M = f"{P}/media"
+
+    async def lib():
+        st, r = await ops.call("GET", M)
+        return {f["name"]: f for f in r["files"]} if st == 200 else r
+
+    async def send(method, path, data=None):
+        async with ops.s.request(method, ops.base + path, data=data) as r:
+            return r.status, await r.read()
+    have = await lib()
+    check("media library, with what is in use", any(f["kind"] == "dasd" and f["in_use"] for f in have.values()), have)
+    disk = next(n for n, f in have.items() if f["kind"] == "dasd" and f["in_use"])
+    st, r = await send("DELETE", f"{M}/{disk.replace('/', '%2F')}")
+    check("a disk in use is not deleted", st == 409, r)
+    deck, big = "E2E%2Fdeck.jcl", os.urandom(3_000_000)
+    st, r = await send("PUT", f"{M}/{deck}", big)
+    check("upload into a directory", st == 200, r)
+    st, r = await send("GET", f"{M}/{deck}")
+    check("download gives the same bytes", st == 200 and r == big, (st, len(r)))
+    st, r = await send("PUT", f"{M}/{deck}", b"x")
+    check("a file that is there is not replaced unasked", st == 409, r)
+    st, r = await send("PUT", f"{M}/{deck}?replace=1", b"//E2E JOB\n")
+    check("replace", st == 200 and (await lib())["E2E/deck.jcl"]["size"] == 10, r)
+    for body in ({"type": "tape", "name": "E2E/lab.aws", "volser": "E2E001", "labels": True},
+                 {"type": "tape", "name": "E2E/nl.aws", "labels": False},
+                 {"type": "dasd", "name": "E2E/new.cckd", "volser": "E2E002", "devtype": "3350", "model": "(standard)"},
+                 {"type": "dasd", "name": "E2E/fba.cfba", "volser": "E2E003", "devtype": "3370", "model": "A1"}):
+        st, r = await ops.call("POST", M, body)
+        check(f"create {body['name']}", st == 200 and body["name"] in await lib(), r)
+    st, r = await ops.call("POST", M, {"type": "tape", "name": "../x.aws"})
+    check("a name outside the library is refused", st in (403, 422), (st, r))
+
+    async def device(n):
+        return next(d for d in (await ops.call("GET", f"{I}/devices"))[1]["devices"] if d["devnum"] == n)
+    rows = (await ops.call("GET", f"{I}/devices"))[1]["devices"]
+    tape = next((d["devnum"] for d in rows if d["class"] == "tape"), None)
+    for name, options in (("E2E/lab.aws", "ro"), ("E2E/nl.aws", "")):
+        st, r = await ops.call("POST", f"{I}/actions/mount", {"devnum": tape, "media": name, "options": options})
+        d = await device(tape)
+        check(f"mount {name}", st == 200 and d["media"] == name and d["options"] == options, (r, d))
+        check("the library shows the drive", tape in (await lib())[name]["in_use"], await lib())
+        st, r = await ops.call("POST", f"{I}/actions/mount", {"devnum": tape})
+        check("unload", st == 200 and not (await device(tape))["media"], r)
+    st, r = await ops.call("POST", f"{I}/actions/mount", {"devnum": tape, "media": "E2E/lab.aws", "options": "x=1"})
+    check("an unknown option is refused", st == 400, r)
+    dasd = next(d["devnum"] for d in rows if d["class"] == "dasd")
+    st, r = await ops.call("POST", f"{I}/actions/mount", {"devnum": dasd, "media": "E2E/new.cckd"})
+    check("a disk is not mounted, with the reason", st == 400 and "device map" in r["error"], r)
+
+    # profiles
+    st, was = await ops.call("GET", f"{P}/profiles")
+    st, r = await ops.call("PUT", f"{P}/profiles/load/e2e", {"address": "0FFF", "clear": True, "description": "a test"})
+    check("a new load profile", st == 200, r)
+    st, r = await ops.call("PUT", f"{P}/profiles/reset/e2e", {"iocds": "A0", "load": "e2e", "description": "a test"})
+    check("a new reset profile", st == 200, r)
+    st, r = await ops.call("GET", f"{P}/profiles")
+    check("both are listed", {"e2e"} == {p["name"] for p in r["load"] if p["address"] == "FFF" and p["clear"]}
+          and any(p["load"] == "e2e" and p["description"] == "a test" for p in r["reset"]), r)
+    st, r = await ops.call("DELETE", f"{P}/profiles/load/e2e")
+    check("a load profile in use is not deleted", st == 409, r)
+    st, r = await ops.call("PUT", f"{P}/profiles/reset/e2e", {"iocds": "A0", "load": ""})
+    check("a reset profile without a load", st == 200 and not next(
+        p for p in (await ops.call("GET", f"{P}/profiles"))[1]["reset"] if p["name"] == "e2e")["load"], r)
+
+    # Export/Import Profile Data
+    D = f"{P}/profile_data"
+    st, media = await ops.call("POST", f"{D}/export", {"target": "media"})
+    check("export to removable media", st == 200 and "e2e" in media["data"]["load_profiles"], media)
+    st, r = await ops.call("POST", f"{D}/export", {"target": "disk"})
+    check("export to the hard drive", st == 200, r)
+    for kind in ("reset", "load"):
+        st, _ = await ops.call("DELETE", f"{P}/profiles/{kind}/e2e")
+        check(f"delete the {kind} profile", st == 200, _)
+    st, r = await ops.call("POST", f"{D}/import", {"source": "disk", "id": r["id"], "assign": True})
+    st2, now = await ops.call("GET", f"{P}/profiles")
+    check("import brings them back", st == 200 and {p["name"] for p in now["load"]} >= {"e2e"}
+          and {p["name"] for p in now["reset"]} >= {"e2e"}, (r, now))
+    st, r = await ops.call("POST", f"{D}/import", {"source": "media", "data": {"format": "x"}})
+    check("other data is not imported", st == 400, r)
+    saved = (await ops.call("GET", D))[1]["saved"]
+    st, r = await ops.call("DELETE", f"{D}/{saved[0]['id']}")
+    check("delete the saved copy", st == 200, r)
+    for kind in ("reset", "load"):
+        await ops.call("DELETE", f"{P}/profiles/{kind}/e2e")
+    check("the profiles are as they were", (await ops.call("GET", f"{P}/profiles"))[1] == was)
+
+    st, r = await ops.call("GET", f"{P}/sioc")
+    check("I/O configuration analyzer", st == 200 and all(x["cu_type"] and x["chpid_type"] for x in r["rows"]) and r["rows"], r)
+    for name in [n for n in await lib() if n.startswith("E2E/")]:
+        st, r = await send("DELETE", f"{M}/{name.replace('/', '%2F')}")
+        check(f"delete {name}", st == 200, r)
+
+
+async def backups(P, ops, service):
+    """Backup and Restore Critical Data of the CPC, which is deactivated."""
+    st, r = await ops.call("POST", f"{P}/backups")
+    check("Backup Critical Data", st == 200, r)
+    if st != 200:
+        return
+    bid = r["id"]
+    async with ops.s.get(f"{ops.base}{P}/backups/{bid}") as d:
+        blob = await d.read()
+    was = (await ops.call("GET", f"{P}/profiles"))[1]
+    first = was["reset"][0]["name"]
+    await ops.call("PUT", f"{P}/profiles/reset/{first}", {"iocds": "A0", "load": "", "description": "changed"})
+    check("a profile is changed", (await ops.call("GET", f"{P}/profiles"))[1] != was)
+    for what, kw in (("from the hard drive", {"params": {"id": bid}}), ("from removable media", {"data": blob})):
+        async with service.s.post(f"{service.base}{P}/restore", **kw) as d:
+            r = await d.json()
+            check(f"Restore Critical Data {what}", d.status == 200, r)
+        print("      " + json.dumps(r))
+    check("the profile is as it was", (await ops.call("GET", f"{P}/profiles"))[1] == was)
+    async with service.s.post(f"{service.base}{P}/restore", data=b"x") as d:
+        check("what is no backup is refused", d.status == 400)
+    st, r = await ops.call("DELETE", f"{P}/backups/{bid}")
+    check("delete the backup", st == 200, r)
 
 
 async def _is(coro, want):

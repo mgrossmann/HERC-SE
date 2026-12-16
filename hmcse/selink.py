@@ -13,6 +13,14 @@ import re
 import aiohttp
 
 
+class Refused(Exception):
+    """An answer the link gives itself, or the SE's problem (RFC 9457)."""
+
+    def __init__(self, status: int, text: str):
+        super().__init__(text)
+        self.status = status
+
+
 class SELink:
     """Connection from the HMC to one Support Element."""
 

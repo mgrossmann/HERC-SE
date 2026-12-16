@@ -21,6 +21,8 @@
   in common) and `HercSELink` (HERC-SE's own SE).
 - `hmcse/ferrite.py`: `FerriteSELink`, which translates the HMC's requests and the events
   to and from the API of a Ferrite SE (`/api/v1`). A path it does not translate is refused.
+- `hmcse/ferrite_files.py`: the part of it that works on the CPC's files (media, mounts,
+  profiles, profile data, backups).
 - `hmcse/hercules.py`: controls one Hercules process (EXTERNALGUI mode: commands on
   stdin, log on stdout, status on stderr).
 - `hmcse/common.py`: users, logon sessions, roles, event hub, shared by both servers.

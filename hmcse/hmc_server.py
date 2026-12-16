@@ -347,7 +347,8 @@ class HMC:
     async def _relay(self, request, link, path, user, headers=None):
         """Pass a request to an SE and its answer back, streaming both ways so
         that large media files are not held in memory."""
-        self._herc_only(link)
+        if link.kind == "ferrite":
+            return await link.relay(request, path, user)
         url, headers = link.base + path, headers or link.headers(user)
         if request.content_type and request.can_read_body:
             headers["Content-Type"] = request.content_type

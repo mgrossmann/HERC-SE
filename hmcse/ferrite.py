@@ -28,7 +28,8 @@ import aiohttp
 
 from .console import TelnetConsole
 from .media import device_class
-from .selink import SELink
+from .ferrite_files import FerriteFiles, media_name
+from .selink import Refused, SELink
 
 try:
     import tomllib
@@ -50,14 +51,6 @@ ORDERS = {"start_all": ("start", False, {}), "stop_all": ("stop", False, {}),
           "store_status": ("store-status", True, {}),
           "reset_normal": ("reset", False, {"type": "normal"}), "reset_clear": ("reset", False, {"type": "clear"})}
 CHANNEL_TYPE = {"BY": "BYTE", "BL": "BLOCK"}
-
-
-class Refused(Exception):
-    """An answer the link gives itself, or the SE's problem (RFC 9457)."""
-
-    def __init__(self, status: int, text: str):
-        super().__init__(text)
-        self.status = status
 
 
 async def detect(http, url: str) -> bool:
@@ -140,15 +133,14 @@ def channel_paths(devices: list, types: dict, active: bool) -> list:
 
 
 def device_row(d: dict) -> dict:
-    medium = (d.get("medium") or {}).get("file") or {}
-    name = medium.get("path") or medium.get("name") or "" if isinstance(medium, dict) else str(medium)
+    name = media_name((d.get("medium") or {}).get("file") or {})
     state = "ready" if d.get("ready") else "not ready"
     if not d.get("attached"):
         state = "not attached" + (f": {d['not_attached']}" if d.get("not_attached") else "")
     info = " ".join(x for x in (d.get("backend"), state, d.get("session"), name) if x)
     return {"devnum": d["number"], "type": d["type"], "file": name, "info": info, "io": None,
-            "chpid": (d.get("paths") or [""])[0], "class": device_class(d["type"]), "options": "", "media": "",
-            "shared": False, "storage": "", "tape_library": "", "configured": name}
+            "chpid": (d.get("paths") or [""])[0], "class": device_class(d["type"]), "options": "ro" if (d.get("medium") or {}).get("read_only") else "",
+            "media": name, "shared": False, "storage": "", "tape_library": "", "configured": ""}
 
 
 def storage_lines(block: dict) -> list:
@@ -170,11 +162,11 @@ def register_lines(what: str, cpu: dict) -> list:
     return ["  ".join(cells[i:i + 4]) for i in range(0, len(cells), 4)]
 
 
-def device_number(text) -> str:
+def device_number(text, why="The load address is a device number of 3 or 4 hexadecimal digits") -> str:
     """A load address as Ferrite writes device numbers: 06A1 is 6A1."""
     n = str(text or "").strip().upper()
     if not re.match(r"^[0-9A-F]{1,4}$", n):
-        raise Refused(400, "The load address is a device number of 3 or 4 hexadecimal digits")
+        raise Refused(400, why)
     return n.lstrip("0").zfill(3)
 
 
@@ -202,10 +194,13 @@ class _WebSocketStream:
 
 # -------------------------------------------------------------------- link
 
-class FerriteSELink(SELink):
+class FerriteSELink(FerriteFiles, SELink):
     """Connection to a Ferrite Support Element."""
 
     kind = "ferrite"
+    V1 = V1
+    epoch = staticmethod(epoch)
+    device_number = staticmethod(device_number)
 
     def __init__(self, hmc, definition: dict):
         super().__init__(hmc, definition)
@@ -213,6 +208,7 @@ class FerriteSELink(SELink):
         self.config: dict = {}          # cpc.toml
         self.devices: list = []
         self.path_types: dict = {}      # channel path -> type
+        self.units: dict = {}           # control unit -> type
         self.mips = 0.0
         self.version: dict = {}
         self.instance = None            # the SE's run and the last event seen of it
@@ -248,24 +244,37 @@ class FerriteSELink(SELink):
         async with ws:
             yield ws
 
-    async def call(self, method: str, path: str, user: str = "", body=None, params=None, optional=False):
-        """An operation of the SE's API: its JSON.  Raises Refused with the
-        problem's text; with optional, None for what is not found."""
-        async with self.hmc.http.request(method, self.base + V1 + path, headers=self.headers(user), json=body, params=params,
-                                         timeout=aiohttp.ClientTimeout(total=30)) as r:
-            text = await r.text()
-        try:
-            data = json.loads(text) if text else None
-        except ValueError:
-            data = text
+    async def refused(self, r, text=None):
+        """Raise what an answer of the SE refuses."""
         if r.status == 401:
             raise self._refused_token()
-        if r.status == 404 and optional:
-            return None
         if r.status >= 300:
+            try:
+                data = json.loads(await r.text() if text is None else text)
+            except ValueError:
+                data = None
             raise Refused(r.status, problem_text(data, r.status))
+
+    async def exchange(self, method: str, path: str, user: str = "", body=None, params=None, optional=False,
+                       headers=None, data=None, text=False) -> tuple:
+        """A request of the SE's API: its answer (as it is with text), and
+        the answer's ETag.  With optional, None for what is not there."""
+        async with self.hmc.http.request(method, self.base + V1 + path, headers={**self.headers(user), **(headers or {})},
+                                         json=body, data=data, params=params, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            answer = await r.text()
+        if r.status == 404 and optional:
+            return None, ""
+        await self.refused(r, answer)
         self.read_sequence = int(r.headers.get("Ferrite-Event-Sequence") or 0)
-        return data
+        if not text:
+            try:
+                answer = json.loads(answer) if answer else None
+            except ValueError:
+                pass
+        return answer, r.headers.get("ETag", "")
+
+    async def call(self, *args, **kw):
+        return (await self.exchange(*args, **kw))[0]
 
     @property
     def _cpc(self) -> str:
@@ -303,6 +312,13 @@ class FerriteSELink(SELink):
         if (method, rest) == ("POST", "profiles/assign"):
             await self.call("PATCH", self._cpc, user, {"activation_profile": str(body.get("name", ""))})
             return {"ok": True}
+        m = re.match(r"^profiles/(reset|load)/([^/]+)$", rest)
+        if m and method == "PUT":
+            return await self._put_profile(m[1], m[2], body, user)
+        if m and method == "DELETE":
+            return await self._delete_profile(m[1], m[2], user)
+        if rest.split("/")[0] == "profile_data":
+            return await self._profile_data(method, rest.partition("/")[2], user, body)
         if (method, rest) == ("GET", "sysinfo"):
             return self._sysinfo()
         raise self._not_served()
@@ -345,6 +361,8 @@ class FerriteSELink(SELink):
                 raise Refused(400, "Select a CP")
             await self.call("POST", f"{path}/{op}", user, order)
             return {"ok": True}
+        if action == "mount":
+            return await self._mount(body, user)
         if action == "load":
             return await self._load(path, user, body)
         if action == "os_command":
@@ -374,14 +392,15 @@ class FerriteSELink(SELink):
     async def _load(self, path, user, body):
         if str(body.get("loadparm") or "").strip() or str(body.get("parm") or "").strip():
             raise Refused(400, "An S/370 has no load parameter: leave Load parameter and Parameters blank")
-        if body.get("save"):
-            raise Refused(400, "The load profiles of a Ferrite CPC are not changed from this console yet: "
-                               "do not select Save these values")
         address = device_number(body.get("address"))
         order = {"type": "clear" if body.get("clear") else "normal"}
         if body.get("store_status") and not body.get("clear"):
             order["store_status"] = True
-        _, profile = await self._load_profile()
+        name, profile = await self._load_profile()
+        if body.get("save"):
+            changes = {"address": address, "ldipl": None, "clear": bool(body.get("clear"))}
+            await self._change_profile("load", name, user, changes)
+            profile = {**profile, **changes}
         # The profile's own address is a load by the profile, with its script.
         if not profile.get("address") or device_number(profile["address"]) != address:
             order["address"] = address
@@ -422,17 +441,8 @@ class FerriteSELink(SELink):
                 "cpumodel": self.cpc.get("model", ""), "lparnum": "", "ostailor": "", "statements": [], "auto_load": False,
                 "devices": [f"{d['number']} {d['type']}" for d in self.devices], "ctc": [], "ctc_remote": [], "ctc_iocp": True,
                 "generated_config": json.dumps(self.config, indent=2),
-                "load": {"address": load.get("address", ""), "clear": load.get("type") == "clear", "loadparm": "", "parm": "",
+                "load": {"address": load.get("address", ""), "clear": bool(load.get("clear")), "loadparm": "", "parm": "",
                          "store_status": False, "timeout": 60}}
-
-    async def _profiles(self) -> dict:
-        rows = await self.call("GET", self._cpc + "/profiles/reset")
-        names = [i["name"] for i in self.cpc.get("images", [])]
-        return {"assigned": self.cpc.get("activation_profile", "default"),
-                "last_reset": self.cpc.get("last_reset", {}).get("reset_profile", ""),
-                "reset": [{"name": p["name"], "description": p.get("description", ""), "partitions": names,
-                           "load_delay": 0, "shared_io": None, "iocds": ""} for p in rows],
-                "images": [{"name": n, "description": self.cpc.get("description", ""), "lparnum": ""} for n in names]}
 
     # ------------------------------------------------------------ messages
 
@@ -589,6 +599,8 @@ class FerriteSELink(SELink):
                 data = tomllib.loads(data)
         except (Refused, tomllib.TOMLDecodeError):
             return {}
+        self.units = {f"{c['number']:03X}": c.get("unit", "") for c in (data or {}).get("control_units", [])
+                      if isinstance(c.get("number"), int)}
         return {f"{p['chpid']:02X}": CHANNEL_TYPE.get(p.get("kind"), p.get("kind", ""))
                 for p in (data or {}).get("paths", []) if isinstance(p.get("chpid"), int)}
 
