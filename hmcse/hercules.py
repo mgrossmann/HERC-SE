@@ -20,6 +20,53 @@ from . import processors
 
 HERCULES_BIN = os.environ.get("HERCULES_BIN", "/opt/hercules/bin/hercules")
 
+
+def end_orphans(root: str) -> list:
+    """End the Hercules processes whose configuration file is under root and
+    that this process did not start: those a console left running when it
+    stopped without shutting down (a crash, a kill). They run on, but nothing
+    controls them any more (their console pipes went with the console that
+    started them), and they keep their ports and files. Returns
+    [(pid, configuration file)]. Linux only (/proc); elsewhere nothing."""
+    import signal
+    import time as _time
+    root = os.path.realpath(root) + os.sep
+    found = []
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        if pid == os.getpid():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            argv = [a.decode(errors="replace") for a in argv if a]
+            if not argv or not os.path.basename(argv[0]).startswith("hercules") or "-f" not in argv:
+                continue
+            cfg = argv[argv.index("-f") + 1]
+            if not os.path.isabs(cfg):
+                cfg = os.path.join(os.readlink(f"/proc/{pid}/cwd"), cfg)
+            if os.path.realpath(cfg).startswith(root):
+                found.append((pid, cfg))
+        except (OSError, IndexError, ValueError):
+            continue
+    for pid, _ in found:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = _time.time() + 5
+    for pid, _ in found:
+        while _time.time() < end and os.path.exists(f"/proc/{pid}") and \
+                not open(f"/proc/{pid}/stat").read().split(") ")[-1].startswith("Z"):
+            _time.sleep(0.1)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return found
+
 # Responses to the commands we send ourselves for polling are kept out of the
 # hardware message log.
 _QPROC_LINE = re.compile(r"^HHC17009I PROC (\w\w)(\w\w) (.) +(\d+)%")
@@ -104,6 +151,8 @@ class HerculesImage:
         self.cpus = {}            # "CP00" -> {"state": "operating"|"stopped"|"stopping", "util": int}
         self.hao_index = []       # Automatic Operator: Hercules' rule index -> profile rule
         self.hao_hits = {}        # Hercules' rule index -> matches since the rules were given
+        self.line_hooks = []      # fn(line) for each Hercules message line (tape libraries); not for queries
+        self.os_hooks = []        # fn(text) for each operating system message (tape library mount requests)
         self.psw = ""
         self.target_cpu = ""
         self.wait = False
@@ -294,6 +343,11 @@ class HerculesImage:
                 await self._os(line)
 
     async def _handle_hhc(self, line: str):
+        for fn in list(self.line_hooks):
+            try:
+                fn(line)
+            except Exception:       # noqa: BLE001 - a hook must not stop the log reader
+                pass
         m = _IFACE_OPENED.match(line)
         if m:                                   # an OSA (LCS, QETH) or CTCI device's host interface
             self.ifaces[m.group(1).upper().zfill(4)] = m.group(2)
@@ -489,6 +543,12 @@ class HerculesImage:
         await self.emit({"type": "hwmsg", "image": self.name, "msg": msg})
 
     async def _os(self, text: str, echo: bool = False):
+        if not echo:
+            for fn in list(self.os_hooks):
+                try:
+                    fn(text)
+                except Exception:       # noqa: BLE001 - a hook must not stop the log reader
+                    pass
         msg = {"seq": self._next(), "time": time.time(), "text": text, "echo": echo}
         self.os_messages.append(msg)
         await self.emit({"type": "osmsg", "image": self.name, "msg": msg})
