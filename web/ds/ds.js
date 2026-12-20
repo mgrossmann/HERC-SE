@@ -658,15 +658,55 @@ function volumeGrid(p, rows, groupBy, order) {
     actions: (sel) => [
       ["Create volumes", createVolumes, can(...LOGIC) && S.pools.length > 0],
       ["Create aliases...", () => createAliases(sel), can(...LOGIC) && sel.length > 0 && sel.every((v) => v.kind === "ckd")],
+      ["Import volume...", importVolume, can(...LOGIC) && S.pools.length > 0],
       "-",
       ["Rename...", () => renameVolume(sel[0]), can(...LOGIC) && sel.length === 1],
       ["Expand...", () => expandVolume(sel), can(...LOGIC) && sel.length > 0 && sel.every((v) => v.kind === sel[0].kind && v.kind !== "alias")],
       ["Map to volume group...", () => mapVolumes(sel), can(...LOGIC) && sel.length > 0 && sel.every((v) => v.kind === "fb")],
+      ["Release space...", () => releaseSpace(sel), can(...LOGIC) && sel.length > 0 && sel.every((v) => v.sam === "ese")],
       ["Delete", () => deleteVolumes(sel), can(...LOGIC) && sel.length > 0],
       "-",
       ["Properties", () => volumeProps(sel[0]), sel.length === 1],
     ],
   });
+}
+
+// Thin (ESE) volumes give their extents back; their data is erased.
+function releaseSpace(sel) {
+  dialog("Release Space", `<p>Release the space of ${sel.length} thin volume(s): ${sel.map((v) => esc(v.id)).join(", ")}?</p>
+    <p class="bad">Their data is erased: the volumes are empty afterwards, and their extents go back to the pool.</p>`,
+  [["Release", () => {
+    const byKind = (k) => sel.filter((v) => v.kind === k).map((v) => v.id);
+    const cmds = [...(byKind("ckd").length ? [`initckdvol -action releasespace -quiet ${byKind("ckd").join(" ")}`] : []),
+      ...(byKind("fb").length ? [`initfbvol -action releasespace -quiet ${byKind("fb").join(" ")}`] : [])];
+    runTask("Release Space", cmds, () => refresh().then(() => show(PAGE)));
+  }], ["Cancel", null, true]]);
+}
+
+// HERC-SE extension: a volume made of an existing DASD image (importvol)
+async function importVolume() {
+  let r;
+  try { r = await api("/api/import"); } catch (x) { return dialog("Import Volume", `<p class="bad">${esc(x.message)}</p>`, [["Close", null]]); }
+  const ok = r.files.filter((f) => !f.error);
+  const desc = (f) => (f.kind === "ckd" ? `${f.devtype}, ${f.cyl} cylinders` : `9336, ${f.blocks} blocks`) + (f.compressed ? ", compressed" : "");
+  const pools = (kind) => S.pools.filter((x) => x.stgtype === kind).map((x) => `<option>${esc(x.id)}</option>`).join("");
+  const v = dialog("Import Volume", `<p class="muted">HERC-SE extension: an existing DASD image (CKD, CCKD, FBA or CFBA), put in the
+      storage server's import directory <span class="mono">${esc(r.folder)}</span>, becomes a volume. Its type and size come from the image.</p>
+    ${ok.length ? `<div class="form">
+      <label>Image:</label><select name="file">${ok.map((f) => `<option value="${esc(f.file)}" data-kind="${f.kind}">${esc(f.file)} (${esc(desc(f))})</option>`).join("")}</select>
+      <label>Pool:</label><select name="pool">${pools(ok[0].kind)}</select>
+      <label>Volume ID:</label><input name="id" maxlength="4" placeholder="for example 8010">
+      <label>Volser:</label><input name="volser" maxlength="6" placeholder="(CKD; blank: none)">
+      <label></label><label><input type="checkbox" name="move"> Move the file (instead of copying it)</label></div>`
+      : `<p>There are no DASD images in the import directory.</p>`}
+    ${r.files.filter((f) => f.error).map((f) => `<p class="muted">${esc(f.file)}: ${esc(f.error)}</p>`).join("")}`,
+  ok.length ? [["Import", async (d) => {
+    const cmd = `importvol -extpool ${val(d, "pool")} -file "${val(d, "file")}"` + (val(d, "volser") ? ` -volser ${val(d, "volser")}` : "")
+      + (val(d, "move") ? " -move" : "") + ` ${val(d, "id")}`;
+    runTask("Import Volume", [cmd], () => refresh().then(() => show(PAGE)));
+  }], ["Cancel", null, true]] : [["Close", null]]);
+  const file = v.querySelector("[name=file]");
+  if (file) file.onchange = () => { v.querySelector("[name=pool]").innerHTML = pools(file.selectedOptions[0].dataset.kind); };
 }
 
 PAGES.volumes = (p) => {
@@ -742,6 +782,7 @@ function createVolumes() {
       <label>Quantity:</label><input type="number" name="qty" value="4" min="1" max="256">
       <label class="ckd">Volume type:</label><select class="ckd" name="dt"><option value="3390">3390</option><option value="3390-A">3390-A (EAV)</option><option value="3380">3380</option></select>
       <label>Capacity:</label><span><input type="number" name="cap" value="3339" min="1" style="min-width:120px"> <select name="unit"></select></span>
+      <label>Allocation:</label><select name="sam"><option value="standard">Standard (fully allocated)</option><option value="ese">Thin (extent space-efficient): extents as written</option></select>
       <label>Name prefix:</label><input type="text" name="name" maxlength="11" placeholder="optional; the volume ID is appended">
       <label class="ckd">Volume serial prefix:</label><input class="ckd" type="text" name="volser" maxlength="2" placeholder="optional: 2 characters">
       <span class="hint ckd">With a prefix, each volume gets a VOL1 label: prefix + volume ID (for example SY8000). Without it, initialize the volumes with ICKDSF.</span>
@@ -813,7 +854,7 @@ function volumeCommands(v, kind) {
     if (!S.lcus.some((l) => l.id === lss)) cmds.push(`mklcu -qty 1 -id ${lss} -ss ${lss}00 -lcutype 3990-6`);
     const cap = val(v, "unit") === "mod" ? `mod${val(v, "cap")}` : val(v, "cap");
     const vs = val(v, "volser");
-    cmds.push(`mkckdvol -extpool ${pool} -cap ${cap} -datatype ${val(v, "dt")}${name ? ` -name ${name}_#h` : ""}${vs ? ` -volser ${vs}` : ""} ${range}`);
+    cmds.push(`mkckdvol -extpool ${pool} -cap ${cap} -datatype ${val(v, "dt")}${val(v, "sam") === "ese" ? " -sam ese" : ""}${name ? ` -name ${name}_#h` : ""}${vs ? ` -volser ${vs}` : ""} ${range}`);
     const per = +val(v, "alias");
     if (per > 0) {
       const top = 255;
@@ -821,7 +862,7 @@ function volumeCommands(v, kind) {
     }
   } else {
     const vg = val(v, "vg");
-    cmds.push(`mkfbvol -extpool ${pool} -cap ${val(v, "cap")} -type ${val(v, "unit")}${name ? ` -name ${name}_#h` : ""}${vg ? ` -volgrp ${vg}` : ""} ${range}`);
+    cmds.push(`mkfbvol -extpool ${pool} -cap ${val(v, "cap")} -type ${val(v, "unit")}${val(v, "sam") === "ese" ? " -sam ese" : ""}${name ? ` -name ${name}_#h` : ""}${vg ? ` -volgrp ${vg}` : ""} ${range}`);
   }
   return cmds;
 }
@@ -1040,9 +1081,18 @@ PAGES.mirror = (p) => {
         ["Remove pairs", () => confirmTask(`Remove pairs ${prim.map((x) => x.id).join(", ")}? Both volumes keep their data.`, "Remove pairs",
           [`rmpprc -quiet -remotedev ${dev} ${prim.map((x) => x.id).join(" ")}`]), can(...LOGIC) && prim.length === sel.length && sel.length > 0],
         "-",
+        ["Freeze (consistency group)", () => confirmTask(`Suspend the pairs of LSS pair(s) ${[...new Set(prim.map((x) => `${x.source.slice(0, 2)}:${x.target.slice(0, 2)}`))].join(", ")} and hold their hosts' I/O until Unfreeze (or 60 seconds)?`,
+          "Freeze", [`freezepprc -remotedev ${dev} ${[...new Set(prim.map((x) => `${x.source.slice(0, 2)}:${x.target.slice(0, 2)}`))].join(" ")}`]),
+          can(...LOGIC) && prim.length === sel.length && sel.length > 0],
+        ["Unfreeze", () => runTask("Unfreeze", [`unfreezepprc -remotedev ${dev} ${[...new Set(prim.map((x) => `${x.source.slice(0, 2)}:${x.target.slice(0, 2)}`))].join(" ")}`]),
+          can(...LOGIC) && prim.length === sel.length && sel.length > 0 && prim.some((x) => x.reason === "Freeze")],
+        "-",
         ["Failover (make the targets usable here)", () => confirmTask(`Make ${sec.map((x) => x.target).join(", ")} usable by this storage system's hosts? Do it when the primary is lost, or to test the secondary.`,
           "Failover", [`failoverpprc -remotedev ${dev} -type ${sec[0].type || "mmir"} ${sec.map((x) => `${x.target}:${x.source}`).join(" ")}`]),
-          can(...LOGIC) && sec.length === sel.length && sel.length > 0 && sec.every((x) => x.state === "Target Full Duplex")]];
+          can(...LOGIC) && sec.length === sel.length && sel.length > 0 && sec.every((x) => x.state === "Target Full Duplex")],
+        ["Failback (copy these volumes to the other storage system)", () => confirmTask(`Make ${sec.map((x) => x.target).join(", ")} primaries again and copy them onto ${sec.map((x) => x.source).join(", ")} of ${dev}? This storage system needs a path to it.`,
+          "Failback", [`failbackpprc -remotedev ${dev} -type ${sec[0].type || "mmir"} ${sec.map((x) => `${x.target}:${x.source}`).join(" ")}`]),
+          can(...LOGIC) && sec.length === sel.length && sel.length > 0 && sec.every((x) => /Suspended \(Host Source\)/.test(x.state))]];
     },
   });
 };
@@ -1052,14 +1102,20 @@ function createPath() {
   dialog("Create Path", `<div class="form">
       <label>Source LSS:</label><select name="src">${lss.map((l) => `<option>${l}</option>`).join("")}</select>
       <label>Target LSS:</label><input type="text" name="tgt" maxlength="2" placeholder="for example 80">
-      <label>Remote storage image:</label><input type="text" name="dev" placeholder="IBM.2107-75xxxxx">
+      <label>Remote storage image:</label><input type="text" name="dev" placeholder="IBM.2107-75xxxxx" value="">
+      <span class="hint">This storage image (${esc(S.system.image_id)}) for a path between two of its own LSSs: then no console or key is needed.</span>
       <label>Remote WWNN:</label><input type="text" name="wwnn" placeholder="optional, checked when given">
       <label>Remote console:</label><input type="text" name="url" value="http://">
       <label>Attachment key:</label><input type="password" name="key">
       <span class="hint">The key of a host connection of type HERC-SE Remote Mirror on the remote storage console.</span>
+      <label>Certificate (SHA-256):</label><input type="text" name="fp" placeholder="for https://: blank takes the one it shows">
+      <label>Consistency group:</label><label><input type="checkbox" name="cg"> Freeze all of the path's pairs when one is suspended by an error</label>
       <label>Ports:</label><input type="text" name="ports" value="I0100:I0100"></div>`,
     [["Create", (v) => {
-      runTask("Create Path", [`mkpprcpath -remotedev ${val(v, "dev")}${val(v, "wwnn") ? ` -remotewwnn ${val(v, "wwnn")}` : ""} -srclss ${val(v, "src")} -tgtlss ${val(v, "tgt") || val(v, "src")} -remoteurl ${val(v, "url")} -remotekey ${val(v, "key")} ${val(v, "ports")}`]);
+      const local = val(v, "dev").toUpperCase() === S.system.image_id.toUpperCase();
+      const remote = local ? "" : ` -remoteurl ${val(v, "url")} -remotekey ${val(v, "key")}${val(v, "fp") ? ` -remotefingerprint ${val(v, "fp")}` : ""}`;
+      const cg = val(v, "cg") ? " -consistgrp" : "";
+      runTask("Create Path", [`mkpprcpath -remotedev ${val(v, "dev")}${val(v, "wwnn") ? ` -remotewwnn ${val(v, "wwnn")}` : ""} -srclss ${val(v, "src")} -tgtlss ${val(v, "tgt") || val(v, "src")}${remote}${cg} ${val(v, "ports")}`]);
     }], ["Cancel", null, true]]);
 }
 
@@ -1186,7 +1242,10 @@ PAGES.prefs = (p) => {
     <label>Login message:</label><textarea name="msg" rows="4" ${can(...ADMIN) ? "" : "disabled"}>${esc(s.login_message)}</textarea>
     <span class="hint">Shown on the logon page.</span>
     <label>Log out after:</label><span><input type="number" name="min" min="5" max="1440" value="${s.logout_minutes}" style="min-width:90px" ${can(...ADMIN) ? "" : "disabled"}> minutes without activity</span>
-    <span></span><span><button class="btn sv" ${can(...ADMIN) ? "" : "disabled"}>Save</button> <span class="res"></span></span></div>`;
+    <span></span><span><button class="btn sv" ${can(...ADMIN) ? "" : "disabled"}>Save</button> <span class="res"></span></span>
+    <label>Backup:</label><span><button class="btn bk" ${can(...ADMIN) ? "" : "disabled"}>Download Backup</button></span>
+    <span></span><span class="hint">The console's configuration: users, pools, volume definitions, hosts and their attachment keys (not the volumes' contents). Restore it with storage.sh --restore FILE while the console is stopped. It holds password hashes and keys: keep it safe.</span></div>`;
+  $(".bk", p).onclick = () => { location.href = "/api/backup"; };
   $(".sv", p).onclick = async () => {
     try {
       await api("/api/settings", { method: "PUT", body: { login_message: $("[name=msg]", p).value, logout_minutes: +$("[name=min]", p).value } });

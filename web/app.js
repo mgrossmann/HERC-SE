@@ -97,7 +97,7 @@ function handleEvent(ev) {
 function cpcStatus(cpc) {
   if (cpc.se && cpc.se.reachable === false) return "No communication";
   const st = cpc.images.map((i) => i.status);
-  if (st.some((s) => s === "Disabled wait" || s === "Check stopped")) return "Exceptions";
+  if (st.some((s) => ["Disabled wait", "Check stopped", "Status check"].includes(s))) return "Exceptions";
   if (st.some((s) => s === "Operating")) return "Operating";
   return "Not operating";
 }
@@ -186,7 +186,7 @@ function objStatus(o) {
 }
 // Statuses an object can have, for the Acceptable Status settings.  Transient
 // states (activating, loading...) never count as exceptions.
-const IMAGE_STATUSES = ["Operating", "Not operating", "Not activated", "Stopped CPs", "Disabled wait", "Check stopped"];
+const IMAGE_STATUSES = ["Operating", "Not operating", "Not activated", "Stopped CPs", "Disabled wait", "Check stopped", "Status check"];
 const CPC_STATUSES = ["Operating", "Not operating", "Exceptions", "No communication"];
 const CP_STATUSES = ["Operating", "Stopped", "Not operating"];
 const CHPID_STATUSES = ["Operating", "Stopped", "Not activated"];
@@ -212,7 +212,7 @@ function unreadOs(o) { return expandImages([o]).reduce((n, x) => n + (S.osUnread
 const DEFAULT_COLORS = { good: "#00ff00", bad: "#ff0000", hw: "#0000ff", os: "#00ffff" };
 const STATUS_COLORS = {
   "Not operating": "#ff0000", "Not activated": "#ff0000", "Exceptions": "#ff0000", "No communication": "#ff0000",
-  "Stopped CPs": "#ffff00", "Stopped": "#ffff00", "Disabled wait": "#ff00ff", "Check stopped": "#ff00ff",
+  "Stopped CPs": "#ffff00", "Stopped": "#ffff00", "Disabled wait": "#ff00ff", "Check stopped": "#ff00ff", "Status check": "#ff00ff",
 };
 // Gray patterns, for consoles set to show patterns instead of colours.
 const GRAY = {
@@ -926,7 +926,7 @@ function renderTasks(unread) {
     const t = TASKS[id];
     const ok = taskApplies(t, sel);
     return iconEl({
-      label: t.label, pic: t.icon, help: "task:" + id, hint: t.help,
+      label: t.label, pic: t.icon, help: "task:" + id, hint: ferriteRefusal(t, sel) || t.help,
       classes: [ok ? "" : "disabled", S.taskSel === id ? "selected" : "",
         id === "hwmsg" && unread.hw ? "flash" : "", id === "osmsg" && unread.os ? "flash-os" : ""],
       onclick: () => { S.taskSel = id; S.focusArea = "tasks"; render(); },
@@ -949,6 +949,7 @@ function taskListMenu(e) {
 }
 
 function taskApplies(t, sel) {
+  if (ferriteRefusal(t, sel)) return false;
   if (t.target === "none" || t.target === "any") return true;
   if (!sel.length) return false;
   const kinds = t.target === "both" ? ["cpc", "image"] : [].concat(t.target);
@@ -1041,6 +1042,20 @@ const TASKS = {
   hercules: { label: "Hercules Command", icon: ICONS.command, target: "image", help: "Enter a Hercules panel command (system programmer)" },
 };
 
+// Tasks that a CPC of a Ferrite Support Element does not have, and why.
+const isFerrite = (cpc) => cpc?.se?.kind === "ferrite";
+const FERRITE_BASIC = "a Ferrite CPC runs one S/370 image in basic mode, without partitions. Its processors and storage are in the CPC's cpc.toml.";
+const FERRITE_NOT_YET = "the Support Element of a Ferrite CPC has no function for it yet.";
+const FERRITE_HERC = "it belongs to HERC-SE's own Support Element.";
+const FERRITE_S370 = "a System/370 does not have it.";
+for (const [id, why] of Object.entries({
+  new_profile: FERRITE_BASIC, lp_add: FERRITE_BASIC,
+  osa_facilities: FERRITE_S370, load_media: FERRITE_S370, change_media: FERRITE_S370,
+  storage_systems: FERRITE_HERC, tape_libraries: FERRITE_HERC, single_object: FERRITE_HERC, activity_profiles: FERRITE_HERC,
+  configure_chpid: FERRITE_NOT_YET, shadow_files: FERRITE_NOT_YET, auto_activation: FERRITE_NOT_YET, scheduled_operations: FERRITE_NOT_YET,
+})) TASKS[id].notFerrite = why;
+const ferriteRefusal = (t, sel) => (t.notFerrite && sel.some((o) => isFerrite(o.cpc)) ? `Not available for a Ferrite CPC: ${t.notFerrite}` : "");
+
 // Images that tasks act on: a CPC stands for its images; a CP stands for its
 // image (with .cp naming the CP).
 function expandImages(objs, pred = () => true) {
@@ -1058,6 +1073,7 @@ async function runTask(id, sel = selected()) {
   if (!can(id)) return showError(`Your user ID is not authorized to perform ${t.label}.`, t.label);
   countLaunch(id);
   if (!taskApplies(t, sel)) {
+    if (ferriteRefusal(t, sel)) return showError(ferriteRefusal(t, sel), t.label);
     const kinds = t.target === "both" ? ["cpc", "image"] : [].concat(t.target);
     const what = kinds.map((k) => ({ cpc: "CPCs", image: "images", cp: "CPs" }[k])).join(" or ");
     return showError(sel.length
@@ -1122,6 +1138,7 @@ function singleObject(sel) {
     const se = o.cpc.se;
     if (!se?.id) { showError(`The Support Element of ${o.cpc.name} is not known.`, "Single Object Operations"); continue; }
     if (!se.reachable) { showError(`There is no communication with the Support Element of ${o.cpc.name}.`, "Single Object Operations"); continue; }
+    if (se.kind === "ferrite") { showError(`The Support Element of ${o.cpc.name} is a Ferrite SE, which has no workplace of its own: use the HMC's tasks.`, "Single Object Operations"); continue; }
     if (sooWindows.has(se.id)) { WM.restore(sooWindows.get(se.id)); continue; }
     const frame = h("iframe", { class: "soo-frame", src: `${ROOT}/soo/${encodeURIComponent(se.id)}/`, title: `${o.cpc.name} Support Element` });
     const win = WM.create({
@@ -1329,9 +1346,9 @@ async function osWindow(o) {
     onClose: () => { S.listeners.delete(listener); openOsWindows.delete(key); },
     content: (c) => c.append(out,
       h("div", { style: { display: "flex", gap: "6px", alignItems: "center", paddingTop: "6px" } },
-        h("label", {}, "Command:"), cmd, h("label", {}, prio, "Priority"),
+        h("label", {}, "Command:"), cmd, isFerrite(o.cpc) ? null : h("label", {}, prio, "Priority"),
         h("button", { class: "default", onclick: send }, "Send"),
-        h("button", { title: "Hercules extension: rules that answer messages", onclick: () => automaticOperator(o) }, "Automatic Operator..."),
+        isFerrite(o.cpc) ? null : h("button", { title: "Hercules extension: rules that answer messages", onclick: () => automaticOperator(o) }, "Automatic Operator..."),
         h("button", { onclick: () => win.close() }, "Close"))),
   });
   if (!S.osLoaded.has(key)) {
@@ -1770,7 +1787,7 @@ function imageDetails(o) {
     procs.replaceChildren(h("table", { class: "details" },
       h("tr", {}, h("th", {}, "CP"), h("th", {}, "State"), h("th", {}, "Utilization")),
       Object.entries(im.cpus || {}).map(([cp, v]) => h("tr", {}, h("td", {}, cp), h("td", {}, v.state),
-        h("td", {}, h("div", { class: "bar sunken" }, h("div", { style: { width: v.util + "%" } }), h("span", {}, v.util + "%")))))));
+        h("td", {}, h("div", { class: "bar sunken" }, h("div", { style: { width: (v.util || 0) + "%" } }), h("span", {}, v.util == null ? "-" : v.util + "%")))))));
   };
   const listener = (ev) => { if (ev.type === "status" && evCpcId(ev) + "/" + ev.image === key) fill(); };
   const nb = notebook([{ title: "Instance Information", tab: "Instance", el: inst }, { title: "Processors", tab: "Processors", el: procs },
@@ -1792,7 +1809,7 @@ function cpDetails(o) {
     const cur = im ? { kind: "cp", cpc, image: im, cp: o.cp } : o;
     const pt = PTYPES.find((x) => x[1] === o.cp.slice(0, 2));
     inst.replaceChildren(kv([["CP", o.cp], ["Processor type", pt ? `${pt[0]} (${pt[2]})` : o.cp.slice(0, 2)], ["CPU address", o.cp.slice(2)], ["Image", `${o.cpc.name}.${o.image.name}`], ["Status", objStatus(cur)],
-      ["Utilization", v ? v.util + "%" : "-"], ["Target CP for PSW display", im?.target_cpu === o.cp.slice(2) ? "Yes" : "No"]]));
+      ["Utilization", v && v.util != null ? v.util + "%" : "-"], ["Target CP for PSW display", im?.target_cpu === o.cp.slice(2) ? "Yes" : "No"]]));
   };
   const listener = (ev) => { if (ev.type === "status" && evCpcId(ev) + "/" + ev.image === imgKey(o)) fill(); };
   const nb = notebook([{ title: "CP Information", tab: "Instance", el: inst }, { title: "Acceptable Status", tab: "Acceptable Status", el: acceptablePage(o) }]);
@@ -3190,12 +3207,12 @@ async function systemInfo(sel) {
       { title: "System", tab: "System", el: kv([["CPC name", r.cpc.name], ["Machine type", r.cpc.type], ["Model", r.cpc.model],
         ["Serial number", r.cpc.serial], ["Support Element", r.se.name], ["Console version", r.se.version],
         ["Images defined", String(r.images.length)], ["Active images: processors", String(cps)], ["Active images: storage", stor + " MB"]]) },
-      { title: "Processor Emulation", tab: "Hercules", el: h("pre", { class: "mono sunken", style: { background: "#fff", padding: "6px", margin: 0, userSelect: "text", whiteSpace: "pre-wrap" } }, r.hercules.join("\n")) },
+      { title: "Processor Emulation", tab: cpc.se?.kind === "ferrite" ? "Ferrite" : "Hercules", el: h("pre", { class: "mono sunken", style: { background: "#fff", padding: "6px", margin: 0, userSelect: "text", whiteSpace: "pre-wrap" } }, r.hercules.join("\n")) },
       { title: "Host Hardware", tab: "Host", el: kv([["Operating system", r.host.system], ["Architecture", r.host.machine],
         ["Processor", r.host.processor || "-"], ["Processors (cores)", String(r.host.processors)],
         ["Memory", r.host.memory ? `${gb(r.host.memory)} (${gb(r.host.memory_free)} available)` : "-"],
         ["Load average", r.host.load.map((x) => x.toFixed(2)).join("  ")], ["Up", r.host.uptime ? up(r.host.uptime) : "-"],
-        ["Data disk", `${gb(r.disk.free)} free of ${gb(r.disk.total)}`]]) },
+        ["Data disk", r.disk.total ? `${gb(r.disk.free)} free of ${gb(r.disk.total)}` : "-"]]) },
       { title: "Images", tab: "Images", el: h("div", { class: "listbox sunken" }, h("table", { class: "details" },
         h("thead", {}, h("tr", {}, ...["Image", "Status", "Mode", "Architecture", "Processors", "Storage", "Devices", "CHPIDs"].map((t) => h("th", {}, t)))),
         h("tbody", {}, ...r.images.map((i) => h("tr", {}, h("td", {}, i.name), h("td", {}, i.status), h("td", {}, i.mode), h("td", {}, i.archmode),
@@ -3272,14 +3289,16 @@ function cpcDetails(o) {
 // nothing to measure them on.
 
 const activeImages = (cpc) => cpc.images.filter((i) => i.state !== "not_activated" && i.state !== "deactivating");
-const cpUtil = (cpus) => { const v = Object.values(cpus || {}).filter((c) => c.state !== "stopped").map((c) => c.util || 0); return v.length ? v.reduce((a, b) => a + b, 0) / Object.keys(cpus).length : 0; };
+// A Ferrite SE does not measure utilization: null, shown as not available.
+const unmeasured = (cps) => cps.length > 0 && cps.every((c) => c.util == null);
+const cpUtil = (cpus) => { if (unmeasured(Object.values(cpus || {}))) return null; const v = Object.values(cpus || {}).filter((c) => c.state !== "stopped").map((c) => c.util || 0); return v.length ? v.reduce((a, b) => a + b, 0) / Object.keys(cpus).length : 0; };
 
 function cpcActivity(cpc) {
   const imgs = activeImages(cpc);
   if (!imgs.length) return null;
   const cps = imgs.flatMap((i) => Object.values(i.cpus || {}));
   return {
-    cpu: cps.length ? cps.reduce((a, c) => a + (c.state === "stopped" ? 0 : c.util || 0), 0) / cps.length : 0,
+    cpu: unmeasured(cps) ? null : cps.length ? cps.reduce((a, c) => a + (c.state === "stopped" ? 0 : c.util || 0), 0) / cps.length : 0,
     mips: imgs.reduce((a, i) => a + (i.mips || 0), 0),
     sios: imgs.reduce((a, i) => a + (i.sios || 0), 0),
     images: imgs.length, cps: cps.length,
@@ -3310,7 +3329,7 @@ function monitorsDashboard(sel) {
       return h("tr", { ondblclick: () => systemActivity([c]) },
         h("td", {}, checks.get(c.id)), h("td", {}, c.name), h("td", {}, c.status || ""),
         h("td", { style: { width: "150px" } }, actBar(a ? a.cpu : null)),
-        h("td", { style: { width: "150px" } }, actBar(a ? ioScale("cpc:" + c.id, a.sios) : null, a ? `${a.sios} SIO/s` : null, true)),
+        h("td", { style: { width: "150px" } }, actBar(a && !isFerrite(c) ? ioScale("cpc:" + c.id, a.sios) : null, a ? `${a.sios} SIO/s` : null, true)),
         h("td", { class: "num" }, a ? a.mips.toFixed(1) : "-"),
         h("td", { class: "num" }, a ? `${a.images} / ${c.images.length}` : `0 / ${c.images.length}`));
     }));
@@ -3359,8 +3378,9 @@ function systemActivity(cpcList) {
     const v = view.value;
     body.replaceChildren(...S.cpcs.filter((c) => ids.includes(c.id)).map((c) => {
       const a = cpcActivity(c);
-      const proc = actBar(a ? a.cpu : null), chan = actBar(a ? ioScale("cpc:" + c.id, a.sios) : null, a ? `${a.sios} SIO/s` : null, true);
-      const text = a ? `Processors ${Math.round(a.cpu)}%, channels ${a.sios} SIO/s` : "Activity data is not available";
+      const io = a && !isFerrite(c);
+      const proc = actBar(a ? a.cpu : null), chan = actBar(io ? ioScale("cpc:" + c.id, a.sios) : null, io ? `${a.sios} SIO/s` : null, true);
+      const text = a && !io ? `${a.mips.toFixed(1)} MIPS; processor and channel activity are not measured` : a ? `Processors ${Math.round(a.cpu)}%, channels ${a.sios} SIO/s` : "Activity data is not available";
       return h("tr", { ondblclick: () => activityDetails(c) }, h("td", { style: { width: "100px" } }, c.name),
         v === "text" ? h("td", { colspan: 2 }, text) : v === "proc" ? h("td", { colspan: 2 }, proc) : v === "chan" ? h("td", { colspan: 2 }, chan)
           : [h("td", {}, proc), h("td", {}, chan)]);
@@ -3409,10 +3429,10 @@ function activityDetails(cpcIn) {
     for (const i of activeImages(c).filter((x) => wanted(p.partitions, x.name))) {
       const u = cpUtil(i.cpus), pk = peaks[i.name];
       rows.push(h("tr", {}, h("td", {}, h("b", {}, i.name)), h("td", {}, actBar(u, null, false, p.proc_threshold && u >= p.proc_threshold)),
-        h("td", {}, `${(i.mips || 0).toFixed(1)} MIPS, ${i.sios || 0} SIO/s`),
+        h("td", {}, `${(i.mips || 0).toFixed(1)} MIPS` + (isFerrite(c) ? "" : `, ${i.sios || 0} SIO/s`)),
         h("td", { title: pk && pk.from ? `Since ${pk.from}` : "" }, pk ? `${pk.mips.toFixed(1)} MIPS, ${pk.sios} SIO/s` : "")));
       if (p.cps) for (const [cp, v] of Object.entries(i.cpus || {})) {
-        const cu = v.state === "stopped" ? 0 : v.util;
+        const cu = v.util == null && isFerrite(c) ? null : v.state === "stopped" ? 0 : v.util || 0;
         rows.push(h("tr", {}, h("td", { style: { paddingLeft: "18px" } }, `${cp} (${v.state})`), h("td", {}, actBar(cu, null, false, p.proc_threshold && cu >= p.proc_threshold)), h("td", {}), h("td", {})));
       }
     }
@@ -3422,7 +3442,7 @@ function activityDetails(cpcIn) {
     const top = Math.max(1, ...crow.map(([, r]) => r));
     chans.replaceChildren(crow.length ? h("table", { class: "details" }, h("tr", {}, h("th", { style: { width: "150px" } }, "Partition / CHPID"), h("th", { style: { width: "200px" } }, "Channel activity"), h("th", {}, "")),
       crow.map(([k, r]) => h("tr", {}, h("td", {}, k), h("td", {}, actBar((100 * r) / top, `${r.toFixed(1)} SIO/s`, true, p.chan_threshold && r >= p.chan_threshold)), h("td", {}))))
-      : h("p", { class: "hint" }, rates.size ? "No channel path of this activity profile is in use." : "Measuring channel activity..."));
+      : h("p", { class: "hint" }, isFerrite(c) ? "A Ferrite CPC does not measure channel activity." : rates.size ? "No channel path of this activity profile is in use." : "Measuring channel activity..."));
   }
   let tick = 0;
   async function poll() {
@@ -3454,7 +3474,7 @@ function activityDetails(cpcIn) {
     onClose: () => { clearInterval(iv); S.listeners.delete(listener); },
     content: (c) => c.append(
       h("div", { class: "form" }, ...field("Activity profile", h("div", {}, ...[pick, " ",
-        can("activity_profiles") && h("button", { onclick: () => activityProfiles(cpcIn, () => loadProfiles(true)) }, "Customize...")].filter(Boolean)))),
+        can("activity_profiles") && !isFerrite(cpcIn) && h("button", { onclick: () => activityProfiles(cpcIn, () => loadProfiles(true)) }, "Customize...")].filter(Boolean)))),
       nb.el,
       h("p", { class: "hint" }, "Channel activity is the I/O rate of each channel path, against the busiest one; Hercules does not measure channel busy time. Orange: above the activity profile's threshold. Peak: the highest rates Hercules observed in its current interval.")),
   });
@@ -3647,7 +3667,8 @@ function siocAnalyzer(cpc) {
         t + (sort && sort.key === k ? (sort.dir > 0 ? " ▲" : " ▼") : ""))))),
       h("tbody", {}, rows.map((r) => h("tr", {}, v.cols.map(([k]) => h("td", { class: typeof r[k] === "number" ? "num" : "" }, Array.isArray(r[k]) ? r[k].join(", ") : r[k])))))));
     status.textContent = `${rows.length} row(s)` + (filter ? `; filter: ${filter.label} ${filter.value}` : "") +
-      ". PCHIDs are numbered by the Support Element from the partition number and CHPID; Hercules has no physical channels.";
+      (isFerrite(cpc) ? ". A System/370 has no PCHIDs: the channel path is shown for them."
+        : ". PCHIDs are numbered by the Support Element from the partition number and CHPID; Hercules has no physical channels.");
   }
   async function refresh() {
     try { data = (await api("GET", `/api/cpcs/${encodeURIComponent(cpc.id)}/sioc`)).rows; }
@@ -3697,7 +3718,10 @@ function siocAnalyzer(cpc) {
 
 function openProfiles(sel) {
   for (const o of sel.filter((x) => x.kind === "cpc")) profileList(o.cpc);
-  for (const o of expandImages(sel.filter((x) => x.kind !== "cpc"))) profileWindow(o.cpc, o.image.name, false);
+  const images = expandImages(sel.filter((x) => x.kind !== "cpc"));
+  // a Ferrite CPC has no image profiles: its image's are the CPC's
+  for (const cpc of new Set(images.map((o) => o.cpc).filter(isFerrite))) if (!sel.some((x) => x.kind === "cpc" && x.cpc === cpc)) profileList(cpc);
+  for (const o of images.filter((x) => !isFerrite(x.cpc))) profileWindow(o.cpc, o.image.name, false);
 }
 
 // ------------------------------------------------------------ reset profiles
@@ -3716,15 +3740,19 @@ async function profileList(cpc) {
   async function fill() {
     try { data = await api("GET", profPath(cpc)); } catch (e) { showError(e.message, T); return false; }
     const rows = [...data.reset.map((p) => ({ name: p.name, type: "Reset", desc: p.description })),
+      ...(data.load || []).map((p) => ({ name: p.name, type: "Load", desc: p.description })),
       ...data.images.map((p) => ({ name: p.name, type: "Image", desc: p.description }))];
-    if (!chosen || !rows.some((r) => r.name === chosen)) chosen = data.assigned;
+    // a Ferrite CPC's reset and load profiles can have the same name
+    const at = (r) => r.type + "/" + r.name;
+    if (!chosen || !rows.some((r) => at(r) === chosen)) chosen = "Reset/" + data.assigned;
     list.replaceChildren(h("table", { class: "details" },
       h("thead", {}, h("tr", {}, h("th", {}, "Profile name"), h("th", {}, "Type"), h("th", {}, "Description"))),
       h("tbody", {}, rows.map((r) => {
-        const tr = h("tr", { class: r.name === chosen ? "sel" : "", style: { fontWeight: r.name === data.assigned ? "bold" : "" },
-          onclick: () => { chosen = r.name; list.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel")); tr.classList.add("sel"); },
+        const assigned = r.type === "Reset" && r.name === data.assigned;
+        const tr = h("tr", { class: at(r) === chosen ? "sel" : "", style: { fontWeight: assigned ? "bold" : "" },
+          onclick: () => { chosen = at(r); list.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel")); tr.classList.add("sel"); },
           ondblclick: customize },
-          h("td", {}, r.name + (r.name === data.assigned ? " (assigned)" : "")), h("td", {}, r.type), h("td", {}, r.desc));
+          h("td", {}, r.name + (assigned ? " (assigned)" : "")), h("td", {}, r.type), h("td", {}, r.desc));
         return tr;
       }))));
     return true;
@@ -3742,22 +3770,69 @@ async function profileList(cpc) {
         edit ? h("button", { onclick: del }, "Delete") : null,
         h("button", { onclick: () => win.close() }, "Cancel"))),
   });
-  const kind = () => (data.reset.some((p) => p.name === chosen) ? "reset" : "image");
+  const kind = () => chosen.split("/")[0].toLowerCase();
+  const name = () => chosen.slice(chosen.indexOf("/") + 1);
   function customize() {
     if (!chosen) return;
-    if (kind() === "image") profileWindow(cpc, chosen, false);
-    else resetProfileWindow(cpc, data, chosen, fill);
+    if (kind() === "image") profileWindow(cpc, name(), false);
+    else if (isFerrite(cpc)) ferriteProfileWindow(cpc, data, kind(), name(), fill);
+    else resetProfileWindow(cpc, data, name(), fill);
   }
   async function assign() {
     if (kind() !== "reset") return showError("Only a reset profile can be assigned to the CPC as its activation profile.", T);
-    try { await api("POST", profPath(cpc, "/assign"), { name: chosen }); await fill(); refreshCpcs(); }
+    try { await api("POST", profPath(cpc, "/assign"), { name: name() }); await fill(); refreshCpcs(); }
     catch (e) { showError(e.message, T); }
   }
   async function del() {
-    if (kind() !== "reset") return showError("Delete an image profile from its own window (Customize profile, then Delete).", T);
-    if (!(await messageBox(T, `Delete the reset profile ${chosen}?`, [["Yes", true], ["No", false]]))) return;
-    try { await api("DELETE", profPath(cpc, "/reset/" + encodeURIComponent(chosen))); chosen = null; await fill(); }
+    if (kind() === "image") return showError("Delete an image profile from its own window (Customize profile, then Delete).", T);
+    if (!(await messageBox(T, `Delete the ${kind()} profile ${name()}?`, [["Yes", true], ["No", false]]))) return;
+    try { await api("DELETE", profPath(cpc, `/${kind()}/` + encodeURIComponent(name()))); chosen = null; await fill(); }
     catch (e) { showError(e.message, T); }
+  }
+}
+
+// A reset or load profile of a Ferrite CPC (profiles/<kind>/<name>.toml of
+// its directory).  Saving under another name makes a new profile.
+function ferriteProfileWindow(cpc, data, kind, name, onSaved) {
+  const T = kind === "reset" ? "Customize Reset Profile" : "Customize Load Profile";
+  const edit = can("new_profile");
+  const p = data[kind].find((x) => x.name === name);
+  const input = (value, width) => h("input", { type: "text", value: value || "", style: { width }, disabled: !edit });
+  const check = (on) => h("input", { type: "checkbox", checked: !!on, disabled: !edit });
+  const nameIn = input(name, "14em"), desc = input(p.description, "100%");
+  let rows, value;
+  if (kind === "reset") {
+    const iocds = h("select", { disabled: !edit }, data.slots.map((s) => h("option", { value: s.slot, selected: s.slot === p.iocds }, `${s.slot}  ${s.name || "(blank)"}`)));
+    const names = [...new Set([...data.load.map((x) => x.name), ...(p.load ? [p.load] : [])])];
+    const load = h("select", { disabled: !edit }, h("option", { value: "" }, "None: the CPC is not loaded"),
+      names.map((n) => h("option", { value: n, selected: n === p.load }, n)));
+    rows = [...field("Input/Output Configuration Data Set", iocds),
+      ...field("Load during activation", load, "the load profile that Activate loads with; a power-on reset alone does not load")];
+    value = () => ({ iocds: iocds.value, load: load.value });
+  } else {
+    const address = input(p.address, "6em"), script = input(p.script, "100%");
+    const clear = check(p.clear), stop = check(p.stop);
+    rows = [...field("Load address", address, p.ldipl ? `blank: the control file ${p.ldipl}` : "a device number, e.g. 6A1"),
+      h("div", {}), h("label", {}, clear, "Clear storage before the load"),
+      h("div", {}), h("label", {}, stop, "Stop the CPU after the load"),
+      ...field("Script", script, "a file in the CPC's directory that answers the questions of the load")];
+    value = () => ({ address: address.value, ldipl: p.ldipl, clear: clear.checked, stop: stop.checked, script: script.value });
+  }
+  const win = WM.create({
+    title: `${T} - ${cpc.name}.${name}`, width: 600, height: 360, icon: ICONS.profile,
+    content: (c) => c.append(h("div", { class: "form" }, ...field("Profile name", nameIn, "enter a new name to save a copy"), ...field("Description", desc), ...rows),
+      h("div", { style: { flex: 1 } }),
+      h("div", { class: "buttons right" }, edit ? h("button", { class: "default", onclick: save }, "Save") : null,
+        h("button", { onclick: () => win.close() }, "Cancel"))),
+  });
+  async function save() {
+    const n = nameIn.value.trim();
+    if (!n) return showError("Enter a profile name.", T);
+    if (n !== name && data[kind].some((x) => x.name === n) && !(await messageBox(T, `Replace the ${kind} profile ${n}?`, [["Yes", true], ["No", false]]))) return;
+    try {
+      await api("PUT", profPath(cpc, `/${kind}/` + encodeURIComponent(n)), { description: desc.value, ...value() });
+      win.close(); onSaved?.(); refreshCpcs();
+    } catch (e) { showError(e.message, T); }
   }
 }
 
@@ -4001,22 +4076,25 @@ async function storageSystemsWindow(sel) {
       const url = h("input", { type: "text", value: x ? x.url : "http://", style: { width: "100%" } });
       const key = h("input", { type: "password", placeholder: x ? "(unchanged)" : "", style: { width: "100%" } });
       const chpids = h("input", { type: "text", value: x ? x.chpids.join(" ") : "", placeholder: "for example 40 41 (blank: any)" });
+      // an https:// console's certificate: blank takes the one it shows (compare it with the one the console printed)
+      const fp = h("input", { type: "text", value: "", placeholder: x && x.fingerprint ? `kept: ${x.fingerprint.slice(0, 23)}...` : "https:// only; blank: the console's own", style: { width: "100%", fontFamily: "monospace" } });
       const err = h("div", { class: "error" });
       const w = WM.create({
-        title: x ? `Change Storage System ${x.name}` : "Add Storage System", width: 580, height: 340, icon: ICONS.storageSys,
+        title: x ? `Change Storage System ${x.name}` : "Add Storage System", width: 580, height: 370, icon: ICONS.storageSys,
         content: (c) => c.append(
           h("p", {}, "The storage console's address, and the attachment key of a host connection for this CPC (the storage system's Hosts page, mkhostconnect, or its console's host or channel attachment panel). The CHPIDs are the channels cabled to it: in IOCP Mode, DASD devices reached over them on its control units (2107 for a DS8884, 2105 for an ESS 2105, 3990 and 6310 for a RAMAC 2) are its volumes (CUADD + UNITADD)."),
           h("div", { class: "form" }, ...field("Name", name, "used in device files: ds8k:NAME/LLVV"), ...field("Storage console", url),
-            ...field("Attachment key", key), ...field("CHPIDs", chpids)),
+            ...field("Attachment key", key), ...field("CHPIDs", chpids), ...field("Certificate (SHA-256)", fp)),
           err, h("div", { style: { flex: 1 } }),
           h("div", { class: "buttons right" }, h("button", { class: "default", onclick: go }, x ? "Change" : "Add"), h("button", { onclick: () => w.close() }, "Cancel"))),
       });
       async function go() {
         err.textContent = "Contacting the storage system...";
         try {
-          const r = await api("PUT", `${path}/${encodeURIComponent(name.value.trim().toUpperCase())}`, { url: url.value, key: key.value, chpids: chpids.value });
+          const r = await api("PUT", `${path}/${encodeURIComponent(name.value.trim().toUpperCase())}`, { url: url.value, key: key.value, chpids: chpids.value, fingerprint: fp.value });
           w.close();
-          messageBox(T, `Storage system ${name.value.trim().toUpperCase()} (${r.image_id}) gives this CPC ${r.volumes} volume${r.volumes === 1 ? "" : "s"}. Partitions get them when they are activated.`);
+          messageBox(T, `Storage system ${name.value.trim().toUpperCase()} (${r.image_id}) gives this CPC ${r.volumes} volume${r.volumes === 1 ? "" : "s"}. Partitions get them when they are activated.`
+            + (r.fingerprint ? `\n\nIts certificate is pinned: SHA-256 ${r.fingerprint}. Compare it with the one the storage console printed when it started.` : ""));
           chosen = { name: name.value.trim().toUpperCase() };
           fill();
         } catch (e) { err.textContent = e.message; }
@@ -4047,6 +4125,45 @@ async function storageSystemsWindow(sel) {
 // virtual tape libraries the CPC is attached to (see hmcse/tape/attach.py).
 // Partitions get a library's virtual drives from IOCP (CNTLUNIT UNIT=3490,
 // CUADD on the library's CHPIDs) or profile lines (0580 3490 tl:TL01/VTD000).
+// HMC console action (Hercules extension): the storage systems and tape
+// libraries of all CPCs, one row per subsystem, with the CPCs attached to it.
+async function ioSubsystems() {
+  const T = "I/O Subsystems";
+  const stBody = h("tbody"), tlBody = h("tbody"), notes = h("div", { class: "hint" });
+  const status = (a) => (a.connected ? "Communicating" : `Not communicating${a.error ? `: ${a.error}` : ""}`);
+  const cpcs = (rows) => rows.map((a) => `${a.name} on ${a.cpc}`).join(", ");
+  const fill = async () => {
+    let r;
+    try { r = await api("GET", "/api/io-overview"); } catch (e) { return showError(e.message, T); }
+    stBody.replaceChildren(...(r.storage.length ? r.storage.map((x) => h("tr", {},
+      h("td", {}, x.image_id || "-"), h("td", {}, x.label || "-"), h("td", {}, x.url), h("td", {}, cpcs(x.attached)),
+      h("td", { class: "num" }, String(Math.max(0, ...x.attached.map((a) => a.volumes)))),
+      h("td", {}, x.attached.every((a) => a.connected) ? "Communicating" : x.attached.filter((a) => !a.connected).map((a) => `${a.cpc}: ${status(a)}`).join("; "))))
+      : [h("tr", {}, h("td", { colspan: 6 }, "No CPC has a storage system."))]));
+    tlBody.replaceChildren(...(r.tape.length ? r.tape.map((x) => h("tr", {},
+      h("td", {}, x.library || "-"), h("td", {}, x.library_id || "-"), h("td", {}, x.url), h("td", {}, cpcs(x.attached)),
+      h("td", { class: "num" }, x.scratch == null ? "-" : String(x.scratch)), h("td", { class: "num" }, String(x.attached.reduce((n, a) => n + a.mounted, 0))),
+      h("td", {}, x.attached.every((a) => a.connected) ? "Communicating" : x.attached.filter((a) => !a.connected).map((a) => `${a.cpc}: ${status(a)}`).join("; "))))
+      : [h("tr", {}, h("td", { colspan: 7 }, "No CPC has a tape library."))]));
+    notes.textContent = r.notes.join(" \u2022 ");
+  };
+  const listener = (ev) => { if (["storage_systems", "tape_libraries", "inventory"].includes(ev.type)) fill(); };
+  S.listeners.add(listener);
+  const win = WM.create({
+    title: T, width: 1000, height: 520, icon: ICONS.storageSys, onClose: () => S.listeners.delete(listener),
+    content: (c) => c.append(h("div", { class: "ext-banner" }, "Hercules extension: this task is not in the operations guides."),
+      h("p", { style: { margin: "6px 0 4px" } }, "Storage systems"),
+      h("div", { class: "listbox sunken", style: { height: "150px" } }, h("table", { class: "details", id: "io-storage" },
+        h("thead", {}, h("tr", {}, ...["Storage image", "Model", "Storage console", "Attached CPCs", "Volumes", "Status"].map((t) => h("th", {}, t)))), stBody)),
+      h("p", { style: { margin: "8px 0 4px" } }, "Tape libraries"),
+      h("div", { class: "listbox sunken", style: { flex: 1 } }, h("table", { class: "details", id: "io-tape" },
+        h("thead", {}, h("tr", {}, ...["Library", "Library ID", "Tape library console", "Attached CPCs", "Scratch volumes", "Mounted", "Status"].map((t) => h("th", {}, t)))), tlBody)),
+      notes,
+      h("div", { class: "buttons right" }, h("button", { onclick: fill }, "Refresh"), h("button", { class: "default", onclick: () => win.close() }, "OK"))),
+  });
+  fill();
+}
+
 async function tapeLibrariesWindow(sel) {
   for (const cpc of uniqueCpcs(sel)) {
     const T = `Tape Libraries - ${cpc.name}`;
@@ -4058,6 +4175,51 @@ async function tapeLibrariesWindow(sel) {
     const mountB = h("button", { onclick: mount }, "Mount Volume..."), unloadB = h("button", { onclick: unload }, "Unload");
     const autoB = h("button", { onclick: automount }, "Automatic Mounts...");
     const reqB = h("button", { onclick: libRequest }, "Library Request...");
+    const impB = h("button", { onclick: importTape, title: "A tape file (AWS or HET) of the Media Library becomes a virtual volume" }, "Import...");
+    const expB = h("button", { onclick: exportTape, title: "A copy of a virtual volume in the Media Library" }, "Export...");
+    async function importTape() {
+      if (!chosen) return showError("Select a tape library first.", T);
+      let files = [];
+      try { files = (await api("GET", `/api/cpcs/${encodeURIComponent(cpc.id)}/media`)).files.filter((f) => f.kind === "tape"); } catch (e) { return showError(e.message, T); }
+      if (!files.length) return showError("The Media Library has no tape files (.aws, .het).", T);
+      const file = h("select", {}, ...files.map((f) => h("option", { value: f.name }, `${f.name} (${(f.size / 1e6).toFixed(2)} MB)`)));
+      const volser = h("input", { type: "text", maxlength: 6, placeholder: "blank: its VOL1 label's", style: { textTransform: "uppercase" } });
+      const cat = h("input", { type: "text", maxlength: 4, value: "FF00", style: { width: "6em" } });
+      const err = h("div", { class: "error" });
+      const w = WM.create({
+        title: `Import into ${chosen.name}`, width: 560, height: 300, icon: ICONS.tapeLib,
+        content: (c) => c.append(h("p", {}, `A copy of a Media Library tape file becomes a virtual volume of ${chosen.name}. Its VOLSER is the one given, or its VOL1 label's. Category FF00 is insert; 000F private; a scratch category makes it scratch.`),
+          h("div", { class: "form" }, ...field("Tape file", file), ...field("VOLSER", volser), ...field("Category", cat)), err, h("div", { style: { flex: 1 } }),
+          h("div", { class: "buttons right" }, h("button", { class: "default", onclick: async () => {
+            err.textContent = "Copying the file to the library...";
+            try {
+              const r = await api("POST", `${path}/${encodeURIComponent(chosen.name)}/import`, { file: file.value, volser: volser.value, category: cat.value });
+              w.close();
+              messageBox(T, `${file.value} is volume ${r.volser} (category ${r.category}) of tape library ${chosen.name}.`);
+              fill();
+            } catch (e) { err.textContent = e.message; }
+          } }, "Import"), h("button", { onclick: () => w.close() }, "Cancel"))),
+      });
+    }
+    async function exportTape() {
+      if (!chosen) return showError("Select a tape library first.", T);
+      const volser = h("input", { type: "text", maxlength: 6, style: { textTransform: "uppercase" } });
+      const file = h("input", { type: "text", maxlength: 100, placeholder: "blank: VOLSER.het" });
+      const err = h("div", { class: "error" });
+      const w = WM.create({
+        title: `Export from ${chosen.name}`, width: 560, height: 280, icon: ICONS.tapeLib,
+        content: (c) => c.append(h("p", {}, `A copy of a virtual volume of ${chosen.name} as a new Media Library file (the volume stays in the library). A volume another CPC has mounted cannot be copied until it is given back.`),
+          h("div", { class: "form" }, ...field("VOLSER", volser), ...field("File name", file)), err, h("div", { style: { flex: 1 } }),
+          h("div", { class: "buttons right" }, h("button", { class: "default", onclick: async () => {
+            err.textContent = "Copying the volume...";
+            try {
+              const r = await api("POST", `${path}/${encodeURIComponent(chosen.name)}/export`, { volser: volser.value.toUpperCase(), file: file.value });
+              w.close();
+              messageBox(T, `Volume ${volser.value.toUpperCase()} is in the Media Library as ${r.file} (${(r.size / 1e6).toFixed(2)} MB).`);
+            } catch (e) { err.textContent = e.message; }
+          } }, "Export"), h("button", { onclick: () => w.close() }, "Cancel"))),
+      });
+    }
     async function libRequest() {
       if (!chosen) return showError("Select a tape library first.", T);
       const kw = h("input", { type: "text", value: "STATUS", style: { width: "100%", textTransform: "uppercase" } });
@@ -4114,7 +4276,7 @@ async function tapeLibrariesWindow(sel) {
         h("td", {}, d.image), h("td", {}, d.devnum), h("td", {}, d.drive), h("td", {}, `tl:${x.name}/${d.drive}`),
         h("td", {}, d.m ? d.m.volser : "-"), h("td", {}, d.m ? fmtTime(d.m.since) : "-")))
         : [h("tr", {}, h("td", { colspan: 6 }, "No partition defines a drive of this library (IOCP: CNTLUNIT UNIT=3490 on its CHPIDs; profile: devnum 3490 tl:NAME/VTDnnn)."))]) : []));
-      chgB.disabled = rmB.disabled = !x || !can("tape_libraries_change");
+      chgB.disabled = rmB.disabled = impB.disabled = expB.disabled = !x || !can("tape_libraries_change");
       addB.disabled = !can("tape_libraries_change");
       mountB.disabled = !drive || !!drive.m || !can("mount_media") || !x || !x.connected;
       unloadB.disabled = !drive || !drive.m || !can("mount_media");
@@ -4128,22 +4290,25 @@ async function tapeLibrariesWindow(sel) {
       const url = h("input", { type: "text", value: x ? x.url : "http://", style: { width: "100%" } });
       const key = h("input", { type: "password", placeholder: x ? "(unchanged)" : "", style: { width: "100%" } });
       const chpids = h("input", { type: "text", value: x ? x.chpids.join(" ") : "", placeholder: "for example 50 51 (blank: any)" });
+      // an https:// console's certificate: blank takes the one it shows (compare it with the one the console printed)
+      const fp = h("input", { type: "text", value: "", placeholder: x && x.fingerprint ? `kept: ${x.fingerprint.slice(0, 23)}...` : "https:// only; blank: the console's own", style: { width: "100%", fontFamily: "monospace" } });
       const err = h("div", { class: "error" });
       const w = WM.create({
-        title: x ? `Change Tape Library ${x.name}` : "Add Tape Library", width: 580, height: 340, icon: ICONS.tapeLib,
+        title: x ? `Change Tape Library ${x.name}` : "Add Tape Library", width: 580, height: 370, icon: ICONS.tapeLib,
         content: (c) => c.append(
           h("p", {}, "The tape library console's address, and the attachment key of a host attachment for this CPC (the library's Settings > Host Attachments). The CHPIDs are the channels cabled to it: in IOCP Mode, tape devices on a 3490 control unit reached over them are its virtual drives (CUADD x 16 + UNITADD: VTD000-VTD0FF)."),
           h("div", { class: "form" }, ...field("Name", name, "used in device files: tl:NAME/VTDnnn"), ...field("Tape library console", url),
-            ...field("Attachment key", key), ...field("CHPIDs", chpids)),
+            ...field("Attachment key", key), ...field("CHPIDs", chpids), ...field("Certificate (SHA-256)", fp)),
           err, h("div", { style: { flex: 1 } }),
           h("div", { class: "buttons right" }, h("button", { class: "default", onclick: go }, x ? "Change" : "Add"), h("button", { onclick: () => w.close() }, "Cancel"))),
       });
       async function go() {
         err.textContent = "Contacting the tape library...";
         try {
-          const r = await api("PUT", `${path}/${encodeURIComponent(name.value.trim().toUpperCase())}`, { url: url.value, key: key.value, chpids: chpids.value });
+          const r = await api("PUT", `${path}/${encodeURIComponent(name.value.trim().toUpperCase())}`, { url: url.value, key: key.value, chpids: chpids.value, fingerprint: fp.value });
           w.close();
-          messageBox(T, `Tape library ${name.value.trim().toUpperCase()} (${r.library}, library ID ${r.library_id}) is attached.`);
+          messageBox(T, `Tape library ${name.value.trim().toUpperCase()} (${r.library}, library ID ${r.library_id}) is attached.`
+            + (r.fingerprint ? `\n\nIts certificate is pinned: SHA-256 ${r.fingerprint}. Compare it with the one the tape library console printed when it started.` : ""));
           chosen = { name: name.value.trim().toUpperCase() };
           fill();
         } catch (e) { err.textContent = e.message; }
@@ -4173,7 +4338,8 @@ async function tapeLibrariesWindow(sel) {
         try {
           const r = await api("POST", `/api/cpcs/${encodeURIComponent(cpc.id)}/tape-libraries-mount`, { image: drive.image, devnum: drive.devnum, ...(v ? { volser: v } : { scratch: cat.value }) });
           w.close();
-          messageBox(T, `Volume ${r.volser} is mounted on ${r.drive} (${drive.image} ${drive.devnum}).`);
+          messageBox(T, r.pending ? `The mount request for ${r.volser} on ${r.drive} (${drive.image} ${drive.devnum}) waits for the operator at the tape subsystem's console.`
+            : `Volume ${r.volser} is mounted on ${r.drive} (${drive.image} ${drive.devnum}).`);
           fill();
         } catch (e) { err.textContent = e.message; }
       }
@@ -4187,14 +4353,14 @@ async function tapeLibrariesWindow(sel) {
       } catch (e) { showError(e.message, T); }
     }
     const win = WM.create({
-      title: T, width: 1000, height: 520, icon: ICONS.tapeLib,
+      title: T, width: 1180, height: 520, icon: ICONS.tapeLib,
       content: (c) => c.append(h("div", { class: "ext-banner" }, "Hercules extension: this task is not in the operations guides."),
         h("div", { class: "listbox sunken", style: { height: "130px", marginTop: "6px" } }, h("table", { class: "details" },
           h("thead", {}, h("tr", {}, ...["Name", "Library", "Library ID", "Tape library console", "CHPIDs", "Host attachment", "Scratch volumes", "Mounted here", "Status"].map((t) => h("th", {}, t)))), libBody)),
         h("p", { style: { margin: "8px 0 4px" } }, drvTitle),
         h("div", { class: "listbox sunken", style: { flex: 1 } }, h("table", { class: "details" },
           h("thead", {}, h("tr", {}, ...["Partition", "Device", "Virtual drive", "Device file", "Volume", "Mounted since"].map((t) => h("th", {}, t)))), drvBody)),
-        h("div", { class: "buttons right" }, mountB, unloadB, reqB, autoB, addB, chgB, rmB, h("button", { onclick: fill }, "Refresh"), h("button", { class: "default", onclick: () => win.close() }, "OK"))),
+        h("div", { class: "buttons right" }, mountB, unloadB, reqB, autoB, impB, expB, addB, chgB, rmB, h("button", { onclick: fill }, "Refresh"), h("button", { class: "default", onclick: () => win.close() }, "OK"))),
     });
     const handler = (ev) => { if (ev.type === "tape_libraries" || ev.type === "media") fill(); };
     S.listeners.add(handler);
@@ -4730,7 +4896,7 @@ async function porWindow(sel) {
       title: `${T} - ${o.cpc.name}`, width: 560, height: 360, icon: ICONS.por,
       content: (c) => c.append(notebook([{ title: "General", el: h("div", { class: "form" },
           ...field("Reset profile", pick), h("div", {}), info,
-          ...field("Mode", h("span", {}, "Logically partitioned")),
+          ...field("Mode", h("span", {}, isFerrite(o.cpc) ? "Basic (S/370)" : "Logically partitioned")),
           ...field("Active images", h("span", {}, active.join(", ") || "none"), active.length ? "(ended by the power-on reset)" : "")) }]).el,
         h("label", { style: { margin: "8px 0" } }, perform, " Perform power-on reset"),
         h("div", { class: "buttons right" }, btn, h("button", { onclick: () => win.close() }, "Cancel"))),
@@ -4968,6 +5134,8 @@ async function scheduledOperations(sel) {
 async function profileData(cpc) {
   const T = "Export/Import Profiles";
   const path = (rest = "") => `/api/cpcs/${encodeURIComponent(cpc.id)}/profile_data${rest}`;
+  const count = (x) => (isFerrite(cpc) ? `${x.reset.length} reset, ${(x.load || []).length} load`
+    : `${x.reset.length} reset, ${x.images.length} image, ${(x.activity || []).length} activity`);
   let data;
   try { data = await api("GET", path()); } catch (e) { showError(e.message, T); return; }
   const opts = [["exp_disk", "Export profiles to hard drive"], ["exp_media", "Export profiles to removable media"],
@@ -4983,7 +5151,7 @@ async function profileData(cpc) {
     if (chosen && !data.saved.some((x) => x.id === chosen)) chosen = null;
     chosen = chosen || data.saved[0]?.id || null;
     saved.replaceChildren(...(data.saved.length ? data.saved.map((x) => h("tr", { class: x.id === chosen ? "sel" : "", onclick: () => { chosen = x.id; fillSaved(); } },
-      h("td", {}, when(x.exported)), h("td", {}, x.exported_by), h("td", {}, x.cpc), h("td", {}, `${x.reset.length} reset, ${x.images.length} image, ${(x.activity || []).length} activity`)))
+      h("td", {}, when(x.exported)), h("td", {}, x.exported_by), h("td", {}, x.cpc), h("td", {}, count(x))))
       : [h("tr", {}, h("td", { colspan: 4 }, "No profile data has been exported to the hard drive."))]));
   };
   fillSaved();
@@ -5004,7 +5172,7 @@ async function profileData(cpc) {
   const win = WM.create({
     title: `${T} - ${cpc.name}`, width: 600, height: 470, icon: ICONS.profileData,
     content: (c) => c.append(
-      h("p", {}, `The CPC has ${data.current.reset.length} reset, ${data.current.images.length} image and ${(data.current.activity || []).length} system activity profile(s). Select an option, then click OK. An import replaces profiles of the same name and keeps the others.`),
+      h("p", {}, `The CPC has these profiles: ${count(data.current)}. Select an option, then click OK. An import replaces profiles of the same name and keeps the others.`),
       h("div", {}, radios.map((r) => h("label", { style: { display: "block", padding: "2px 0" } }, r.b, " ", r.t))),
       savedBox, fileBox, assignRow, err,
       h("div", { class: "buttons right" }, h("button", { class: "default", onclick: ok }, "OK"), h("button", { onclick: () => win.close() }, "Cancel"))),
@@ -5023,7 +5191,7 @@ async function profileData(cpc) {
       if (v === "exp_disk") {
         const r = await api("POST", path("/export"), { target: "disk" });
         await refresh();
-        messageBox(T, `The profiles were exported to the hard drive: ${r.reset.length} reset, ${r.images.length} image and ${(r.activity || []).length} system activity profile(s).`, [["OK", null]]);
+        messageBox(T, `The profiles were exported to the hard drive: ${count(r)}.`, [["OK", null]]);
       } else if (v === "exp_media") {
         const r = await api("POST", path("/export"), { target: "media" });
         const a = h("a", { href: URL.createObjectURL(new Blob([JSON.stringify(r.data, null, 1)], { type: "application/json" })), download: r.filename });
@@ -5041,12 +5209,12 @@ async function profileData(cpc) {
           let d;
           try { d = JSON.parse(await f.text()); } catch { err.textContent = "The file is not profile data."; return; }
           body = { source: "media", data: d };
-          about = { reset: Object.keys(d.reset_profiles || {}), images: Object.keys(d.image_profiles || {}), cpc: d.cpc?.name || "?", exported: d.exported || 0 };
+          about = { reset: Object.keys(d.reset_profiles || {}), load: Object.keys(d.load_profiles || {}), activity: Object.keys(d.activity_profiles || {}), images: Object.keys(d.image_profiles || {}), cpc: d.cpc?.name || "?", exported: d.exported || 0 };
         }
         body.assign = assign.checked;
-        const all = [...about.reset, ...about.images];
-        const replaced = all.filter((n) => data.current.reset.includes(n) || data.current.images.includes(n));
-        if (!(await messageBox(T, `Import ${about.reset.length} reset and ${about.images.length} image profile(s) exported from ${about.cpc} on ${when(about.exported)}?`
+        const have = (kind) => (about[kind] || []).filter((n) => (data.current[kind] || []).includes(n));
+        const replaced = [...new Set([...have("reset"), ...have("images"), ...have("load")])];
+        if (!(await messageBox(T, `Import the profiles (${count(about)}) exported from ${about.cpc} on ${when(about.exported)}?`
           + (replaced.length ? `\n\nThese profiles will be replaced: ${replaced.join(", ")}.` : ""), [["OK", true], ["Cancel", false]]))) return;
         const r = await api("POST", path("/import"), body);
         await refresh(); refreshCpcs();
@@ -5079,7 +5247,10 @@ async function backupWindow(cpc, restore) {
   };
   fill();
   const what = cpc ? `the Support Element of ${cpc.name}` : "this Hardware Management Console";
-  const intro = restore
+  const intro = cpc && isFerrite(cpc) ? (restore
+    ? `Restore puts back the configuration (cpc.toml), device map, IOCP source files, profiles and settings of ${cpc.name} from a backup of the same CPC. The CPC must be deactivated first. Profiles that are not in the backup stay. Select a backup kept on this HMC, or restore from removable media.`
+    : `Back up the configuration (cpc.toml), device map, IOCP source files, profiles and settings of ${cpc.name} to the hard drive of this HMC. Disk and tape images are not in it. Select a backup and click Copy to Media to save it as a file.`)
+    : restore
     ? `Restore replaces the configuration, profiles, scheduled operations and OSA configurations of ${what} with those of a backup of the same CPC. Every image must be deactivated first. Select a backup on the hard drive, or restore from removable media.`
     : `Back up the critical data of ${what} to its hard drive. Select a backup and click Copy to Media to save it as a file. A backup holds password hashes: keep the file safe.`;
   const list = h("div", { class: "listbox sunken", style: { height: "150px" } }, h("table", { class: "details" },
@@ -5341,7 +5512,7 @@ async function profileWindow(cpc, name, isNew) {
 // Each CPC's tape, DASD and card image files are kept on its Support Element.
 
 const mediaPath = (cpc, name) => `/api/cpcs/${encodeURIComponent(cpc.id)}/media` + (name ? "/" + encodeURIComponent(name) : "");
-const KIND_NAMES = { dasd: "DASD", tape: "Tape", card: "Card", print: "Printer", software: "Software", other: "Other" };
+const KIND_NAMES = { dasd: "DASD", tape: "Tape", card: "Card", print: "Printer", software: "Software", shadow: "Shadow file", other: "Other" };
 
 function fmtSize(n) {
   if (n < 1024) return n + " bytes";
@@ -5375,7 +5546,7 @@ function mediaWindow(cpc) {
       ondblclick: () => { sel = m; if (manage) download(); },
     }, h("td", {}, m.name), h("td", {}, KIND_NAMES[m.kind]), h("td", { class: "num" }, fmtSize(m.size)),
       h("td", {}, fmtTime(m.modified)), h("td", {}, m.in_use.join(", ")))));
-    free.textContent = `${lib.files.length} files. ${fmtSize(lib.free || 0)} free on the Support Element.`;
+    free.textContent = `${lib.files.length} files.` + (lib.free == null ? "" : ` ${fmtSize(lib.free)} free on the Support Element.`);
   };
   const reload = async () => {
     try { lib = await api("GET", mediaPath(cpc)); } catch (e) { return showError(e.message, "Media Library"); }
@@ -5455,7 +5626,7 @@ function newMedia(cpc, type, lib, done) {
   const dasd = type === "dasd";
   const name = h("input", { type: "text", maxlength: 100, value: dasd ? "VOL001.cckd" : "SCRTCH.aws" });
   const volser = h("input", { type: "text", maxlength: 6, value: dasd ? "VOL001" : "SCRTCH", style: { width: "8em", textTransform: "uppercase" } });
-  const devtype = h("select", {}, ...Object.keys(lib.dasd_models || { 3390: [] }).sort().reverse().map((t) => h("option", { selected: t === "3390" }, t)));
+  const devtype = h("select", {}, ...Object.keys(lib.dasd_models || { 3390: [] }).sort().reverse().map((t) => h("option", { selected: t === (lib.dasd_default || "3390") }, t)));
   const model = h("select");
   const fillModels = () => model.replaceChildren(...(lib.dasd_models?.[devtype.value] || []).map((m) => h("option", { selected: m === "3" }, m)));
   devtype.addEventListener("change", fillModels); fillModels();
@@ -5473,9 +5644,9 @@ function newMedia(cpc, type, lib, done) {
       h("div", { class: "form" },
         ...field("File name", name, dasd ? ".cckd (compressed) or .ckd" : ".aws or .het"),
         ...field("Volume serial", volser),
-        ...(dasd ? [...field("Device type", devtype), ...field("Model", model, "3390-3: 2.8 GB, -9: 8.5 GB, -27: 26 GB when full"),
+        ...(dasd ? [...field("Device type", devtype), ...field("Model", model, isFerrite(cpc) ? "" : "3390-3: 2.8 GB, -9: 8.5 GB, -27: 26 GB when full"),
           h("div", {}), h("label", {}, compressed, "Compressed (the file grows as it is written)"),
-          h("div", {}), h("label", {}, linux, "Formatted for Linux (dasdfmt)")]
+          ...(isFerrite(cpc) ? [] : [h("div", {}), h("label", {}, linux, "Formatted for Linux (dasdfmt)")])]
           : [h("div", {}), h("label", {}, labels, "Standard labels (IEHINITT); clear for an empty, unlabelled tape")])),
       err, h("div", { style: { flex: 1 } }),
       h("div", { class: "buttons right" },
@@ -5508,9 +5679,9 @@ function mountWindow(o) {
   const tlName = (d) => (d && d.tape_library ? d.tape_library.slice(3).split("/")[0] : "");
   const body = h("tbody");
   const media = h("select", { style: { width: "100%" } });
-  const options = h("input", { type: "text", placeholder: "e.g. ro, or ascii eof for a card reader" });
+  const options = h("input", { type: "text", placeholder: isFerrite(o.cpc) ? "tape: ro; cards: binary, noeof" : "e.g. ro, or ascii eof for a card reader" });
   const fill = () => {
-    body.replaceChildren(...devs.filter((d) => d.class !== "other").map((d) => h("tr", {
+    body.replaceChildren(...devs.filter((d) => d.class !== "other" && !(isFerrite(o.cpc) && d.class === "print")).map((d) => h("tr", {
       class: d.devnum === sel?.devnum ? "sel" : "", onclick: () => { sel = d; fill(); fillMedia(); },
     }, h("td", {}, d.devnum), h("td", {}, d.type), h("td", {}, KIND_NAMES[d.class]),
       h("td", {}, d.media || (d.file ? (d.tape_library ? `${d.file.split("/").pop().replace(/\.het$/, "")} (${d.tape_library})` : d.file)
@@ -5554,7 +5725,8 @@ function mountWindow(o) {
       try {
         const r = await api("POST", `/api/cpcs/${encodeURIComponent(o.cpc.id)}/tape-libraries-mount`,
           { image: o.image.name, devnum: sel.devnum, ...(k === "scratch" ? { scratch: v } : { volser: v }) });
-        messageBox("Mount Media", `Volume ${r.volser} of tape library ${r.library} is mounted on ${sel.devnum} (${r.drive}).`);
+        messageBox("Mount Media", r.pending ? `The mount request for ${r.volser} on ${sel.devnum} (${r.drive}) waits for the operator of tape library ${r.library}.`
+          : `Volume ${r.volser} of tape library ${r.library} is mounted on ${sel.devnum} (${r.drive}).`);
         setTimeout(reload, 600);
       } catch (e) { showError(e.message, "Mount Media"); }
       return;
@@ -5571,8 +5743,8 @@ function mountWindow(o) {
     content: (c) => c.append(
       h("div", { class: "listbox sunken" }, h("table", { class: "details" },
         h("thead", {}, h("tr", {}, h("th", {}, "Device"), h("th", {}, "Type"), h("th", {}, "Class"), h("th", {}, "Mounted"), h("th", {}, "In use elsewhere"))), body)),
-      h("div", { class: "form", style: { marginTop: "8px" } }, ...field("Media", media), ...field("Options", options, "Hercules device options")),
-      h("p", { class: "hint" }, "A tape file is used by one partition at a time: one that another partition's drive holds cannot be mounted until it is unloaded there. For a tape library's drive, the list has the library's volumes: the volume goes back to the library when the drive is unloaded."),
+      h("div", { class: "form", style: { marginTop: "8px" } }, ...field("Media", media), ...field("Options", options, isFerrite(o.cpc) ? "" : "Hercules device options")),
+      h("p", { class: "hint" }, isFerrite(o.cpc) ? "Tapes and card decks are mounted on the running CPC. The file of a disk is in the CPC's device map, read at a power-on reset." : "A tape file is used by one partition at a time: one that another partition's drive holds cannot be mounted until it is unloaded there. For a tape library's drive, the list has the library's volumes: the volume goes back to the library when the drive is unloaded."),
       h("div", { class: "buttons right" },
         h("button", { class: "default", onclick: () => act(false) }, "Mount"),
         h("button", { onclick: () => act(true) }, "Unload"),
@@ -6106,7 +6278,7 @@ async function viewConsoleInfo() {
       h("div", { class: "listbox sunken" }, h("table", { class: "details" },
         h("thead", {}, h("tr", {}, ...["Name", "CPC", "Address", "Status", "Code level"].map((x) => h("th", {}, x)))),
         h("tbody", {}, ...(i.support_elements.length ? i.support_elements.map((s) => h("tr", {}, h("td", {}, s.name), h("td", {}, s.cpc), h("td", {}, s.url),
-          h("td", {}, s.communicating ? "Communicating" : "No communication"), h("td", {}, s.version ? `HERC-SE ${s.version}` : "-")))
+          h("td", {}, s.communicating ? "Communicating" : "No communication"), h("td", {}, s.version || "-")))
           : [h("tr", {}, h("td", { colspan: 5 }, "None defined."))]))))] : [];
   const win = WM.create({
     title: T, width: 620, height: i.hercules ? 520 : 480, icon: ICONS.consoleInfo,
@@ -6193,6 +6365,8 @@ function consoleActions() {
   if (!se && can("backup_console")) a.push(["Backup Critical Console Data", ICONS.backup, () => backupWindow(null, false)]);
   if (!se && can("shared_dasd") && !hiddenTask("shared_dasd")) a.push(["Shared DASD Server", ICONS.sharedDasd, sharedDasdServer]);
   if (!se && can("ctc_connections")) a.push(["CTC Connections", ICONS.ctc, ctcConnections]);
+  if (!se && (can("storage_systems") || can("tape_libraries")) && !(hiddenTask("storage_systems") && hiddenTask("tape_libraries")))
+    a.push(["I/O Subsystems", ICONS.storageSys, ioSubsystems]);
   if (!se && !S.session.soo && can("emulators")) a.push(["Configure 3270 Emulators", ICONS.console3270, configureEmulators]);
   a.push(["Logoff", ICONS.logoff, logoff]);
   return sortActions(a);
@@ -6561,7 +6735,7 @@ function addObject() {
   const win = WM.create({
     title: "Add Object Definition", width: 560, height: 300, icon: ICONS.addobj,
     content: (c) => c.append(
-      h("p", {}, "Define a CPC by the address of its Support Element. The SE's API token is shown on the SE under Console Actions > SE API Token."),
+      h("p", {}, "Define a CPC by the address of its Support Element. A HERC-SE Support Element shows its API token under Console Actions > SE API Token; a Ferrite SE keeps it in the file se.token of the CPC's directory (leave it blank for a Ferrite SE that has none)."),
       h("div", { class: "form" }, ...field("SE address", url, ""), ...field("API token", token), ...field("Name (optional)", name)),
       err, h("div", { style: { flex: 1 } }),
       h("div", { class: "buttons right" }, h("button", { class: "default", onclick: go }, "Add"), h("button", { onclick: () => win.close() }, "Cancel"))),

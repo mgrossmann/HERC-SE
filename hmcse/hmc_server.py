@@ -14,125 +14,22 @@ import uuid
 import aiohttp
 from aiohttp import web
 
-from . import backup, common, netdiag
+from . import backup, common, ferrite, netdiag
 from .common import ACTION_TASK, Console, ConfigFile
 from .console import TelnetConsole
 from .hmc_shared import SharedDasdServer
 from .ctc import HmcCtc
+from .ferrite import FerriteSELink
+from .selink import HercSELink, SELink
+from .hercules import end_orphans
 from .wsapi import WebServicesAPI
 
 HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 
 
-class SELink:
-    """Connection from the HMC to one Support Element."""
-
-    def __init__(self, hmc: "HMC", definition: dict):
-        self.hmc = hmc
-        self.d = definition
-        self.reachable = False
-        self.last_error = ""
-        self.cpcs: list[dict] = []
-        self.task = None
-        self.lost = False       # a hardware message was logged for the lost link
-
-    @property
-    def base(self) -> str:
-        return self.d["url"].rstrip("/")
-
-    def headers(self, user: str = "") -> dict:
-        h = {"Authorization": f"Bearer {self.d['token']}"}
-        if user:
-            h["X-HMC-User"] = f"{self.hmc.config.data.get('console_name', 'HMC')}/{user}"
-        return h
-
-    async def request(self, method: str, path: str, user: str = "", **kw):
-        async with self.hmc.http.request(method, self.base + path, headers=self.headers(user),
-                                         timeout=aiohttp.ClientTimeout(total=30), **kw) as resp:
-            try:
-                data = await resp.json(content_type=None)
-            except Exception:
-                data = {"error": (await resp.text())[:300]}
-            return resp.status, data
-
-    async def refresh(self):
-        try:
-            status, data = await self.request("GET", "/api/cpcs")
-            if status != 200:
-                raise RuntimeError(data.get("error", f"HTTP {status}") if isinstance(data, dict) else f"HTTP {status}")
-            self.cpcs = data
-            self.reachable = True
-            self.last_error = ""
-        except Exception as e:
-            self.reachable = False
-            self.last_error = str(e) or type(e).__name__
-
-    async def run(self):
-        """Keep an event stream open to the SE, reconnecting when it drops."""
-        delay = 2
-        while True:
-            try:
-                ws_url = re.sub(r"^http", "ws", self.base) + "/api/events"
-                async with self.hmc.http.ws_connect(ws_url, headers=self.headers(), heartbeat=30) as ws:
-                    await self.refresh()
-                    await self.hmc.publish_inventory()
-                    asyncio.create_task(self.hmc.shared.push(self))
-                    asyncio.create_task(self.hmc.ctc.push(force=True))
-                    if self.lost:
-                        self.lost = False
-                        await self.hmc.console.console_message(
-                            "HMC0002I", f"Communication with the Support Element {self.d['name']} ({self.base}) is restored")
-                    delay = 2
-                    async for msg in ws:
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            continue
-                        event = json.loads(msg.data)
-                        if event.get("type") == "messenger":
-                            continue        # Console Messenger stays on its console
-                        if event.get("type") == "hmc_shared_tunnel":
-                            asyncio.create_task(self.hmc.shared.tunnel(self, event))
-                            continue
-                        if event.get("type") == "ctc_tunnel":
-                            asyncio.create_task(self.hmc.ctc.tunnel(self, event))
-                            continue
-                        event["se"] = self.d["id"]
-                        if event.get("type") in ("status", "inventory"):
-                            self._apply(event)
-                            if self.hmc.ctc.cfg["pairs"]:
-                                asyncio.create_task(self.hmc.ctc.push())     # a CTC partner's state
-                        if event.get("type") == "inventory":
-                            names = {c["name"] for c in self.cpcs}
-                            await self.refresh()
-                            if {c["name"] for c in self.cpcs} != names:
-                                asyncio.create_task(self.hmc.shared.push(self))
-                        await self.hmc.console.hub.publish(event)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.last_error = str(e) or type(e).__name__
-            was = self.reachable
-            self.reachable = False
-            if was:
-                await self.hmc.publish_inventory()
-                self.hmc.ctc.lost(self)
-                asyncio.create_task(self.hmc.ctc.push())
-            if not self.lost:
-                self.lost = True
-                await self.hmc.console.console_message(
-                    "HMC0001E", f"Communication with the Support Element {self.d['name']} ({self.base}) is not active"
-                    + (f": {self.last_error}" if self.last_error else ""))
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 30)
-
-    def _apply(self, event: dict):
-        if event.get("type") != "status":
-            return
-        for cpc in self.cpcs:
-            if cpc["name"] == event.get("cpc"):
-                for i, img in enumerate(cpc["images"]):
-                    if img["name"] == event["image"]:
-                        keep = {k: img.get(k) for k in ("description", "numcpu", "maxcpu", "mainsize", "archmode", "processors", "mode")}
-                        cpc["images"][i] = dict(event["summary"], **keep)
+def make_link(hmc: "HMC", definition: dict) -> SELink:
+    """The link for an object definition; one without a kind is a HERC-SE SE."""
+    return (FerriteSELink if definition.get("kind") == "ferrite" else HercSELink)(hmc, definition)
 
 
 class HMC:
@@ -154,7 +51,7 @@ class HMC:
                 for cpc in link.cpcs:
                     c = dict(cpc)
                     c["id"] = f"{link.d['id']}:{cpc['name']}"
-                    c["se"] = {"id": link.d["id"], "name": link.d["name"], "url": link.d["url"], "reachable": True}
+                    c["se"] = {"id": link.d["id"], "name": link.d["name"], "url": link.d["url"], "kind": link.kind, "reachable": True}
                     out.append(c)
             else:
                 out.append({
@@ -163,7 +60,7 @@ class HMC:
                     "type": "", "model": "", "serial": "",
                     "status": "No communication",
                     "se": {"id": link.d["id"], "name": link.d["name"], "url": link.d["url"],
-                           "reachable": False, "error": link.last_error},
+                           "kind": link.kind, "reachable": False, "error": link.last_error},
                     "images": [],
                 })
         return sorted(out, key=lambda c: c["name"])
@@ -182,7 +79,7 @@ class HMC:
         return link, name
 
     def start_link(self, d: dict):
-        link = SELink(self, d)
+        link = make_link(self, d)
         self.links[d["id"]] = link
         link.task = asyncio.create_task(link.run())
 
@@ -209,6 +106,7 @@ class HMC:
         r.add_route("*", "/api/cpcs/{cpc}/activity_profiles{rest:(/.*)?}", self.cpc_forward)
         r.add_get("/api/cpcs/{cpc}/maxrates", self.cpc_forward)
         r.add_route("*", "/api/cpcs/{cpc}/storage-systems{rest:(/.*)?}", self.cpc_forward)
+        r.add_get("/api/io-overview", self.io_overview)
         r.add_route("*", "/api/cpcs/{cpc}/tape-libraries{rest:(/.*)?}", self.cpc_forward)
         r.add_post("/api/cpcs/{cpc}/tape-libraries-mount", self.cpc_forward)
         r.add_route("*", "/api/cpcs/{cpc}/tape-automount", self.cpc_forward)
@@ -232,11 +130,15 @@ class HMC:
         r.add_get("/api/ws-api-settings", self.get_ws_api)
         r.add_put("/api/ws-api-settings", self.put_ws_api)
         app.on_startup.append(self.startup)
+        app.on_shutdown.append(self.shutdown)
         app.on_cleanup.append(self.cleanup)
         return app
 
     async def startup(self, app):
         self.http = aiohttp.ClientSession()
+        for pid, _ in end_orphans(self.shared.dir):
+            self.console.log_event("HMC", f"The Shared DASD Server's Hercules process (pid {pid}) was still running from an "
+                                          "HMC that stopped without shutting down; it was ended")
         for d in self.config.data["se_definitions"]:
             self.start_link(d)
         if self.shared.cfg["autostart"] and self.shared.cfg["devices"]:
@@ -245,6 +147,11 @@ class HMC:
             except RuntimeError as e:
                 await self.console.console_message("HMC0012E", f"The Shared DASD Server did not start: {e}")
         await self.wsapi.start()
+
+    async def shutdown(self, app):
+        """First, before the server waits for open connections to end: the
+        Shared DASD Server's Hercules must not outlive the HMC."""
+        await self.shared.stop()
 
     async def cleanup(self, app):
         await self.wsapi.stop()
@@ -326,31 +233,7 @@ class HMC:
         image = request.match_info["image"]
         ws = common.BrowserWebSocket(heartbeat=30, max_msg_size=1 << 20)
         await ws.prepare(request)
-        url = re.sub(r"^http", "ws", link.base) + f"/api/cpcs/{cpc_name}/images/{image}/console/{kind}"
-        try:
-            se_ws = await self.http.ws_connect(url, headers=link.headers(user), heartbeat=30, max_msg_size=1 << 20)
-        except Exception as e:
-            await ws.send_json({"type": "error", "text": f"Could not reach the Support Element: {e}"})
-            await ws.close()
-            return ws
-
-        async def from_se():
-            async for msg in se_ws:
-                if msg.type == aiohttp.WSMsgType.BINARY:
-                    await ws.send_bytes(msg.data)
-                elif msg.type == aiohttp.WSMsgType.TEXT:
-                    await ws.send_str(msg.data)
-            if not ws.closed:
-                await ws.close()
-
-        pump = asyncio.create_task(from_se())
-        try:
-            async for msg in ws:
-                if msg.type == web.WSMsgType.BINARY:
-                    await se_ws.send_bytes(msg.data)
-        finally:
-            pump.cancel()
-            await se_ws.close()
+        await link.console(ws, cpc_name, image, kind, user)
         return ws
 
     # --------------------------------------------- configure 3270 emulators
@@ -453,6 +336,7 @@ class HMC:
             raise web.HTTPNotFound(text="No such Support Element.")
         if not link.reachable:
             raise web.HTTPServiceUnavailable(text=f"No communication with the Support Element {link.d['name']}: {link.last_error}")
+        self._herc_only(link)
         path = "/" + request.match_info["path"]
         headers = link.headers(user)
         headers["X-SOO-Role"] = ",".join(roles)
@@ -461,11 +345,22 @@ class HMC:
         if path == "/":
             self.console.log_event(user, f"Single Object Operations started on {link.d.get('cpc_name') or link.d['name']}")
         # The HMC's own cookies are not passed on to the SE.
-        return await self._relay(request, link.base + path, headers)
+        return await self._relay(request, link, path, user, headers)
 
-    async def _relay(self, request, url, headers):
+    @staticmethod
+    def _herc_only(link):
+        """Tasks that pass on HERC-SE's own requests as they are."""
+        if link.kind != "hercules":
+            raise web.HTTPNotImplemented(
+                text=json.dumps({"error": f"This task is not available for {link.d.get('cpc_name') or link.d['name']}: "
+                                          "its Support Element is a Ferrite SE"}), content_type="application/json")
+
+    async def _relay(self, request, link, path, user, headers=None):
         """Pass a request to an SE and its answer back, streaming both ways so
         that large media files are not held in memory."""
+        if link.kind == "ferrite":
+            return await link.relay(request, path, user)
+        url, headers = link.base + path, headers or link.headers(user)
         if request.content_type and request.can_read_body:
             headers["Content-Type"] = request.content_type
         if request.content_length is not None:
@@ -494,10 +389,13 @@ class HMC:
             link = self.links.get(d["id"])
             row = {"name": d["name"], "cpc": d.get("cpc_name", ""), "url": d["url"],
                    "communicating": bool(link and link.reachable), "version": ""}
-            if row["communicating"]:
+            if row["communicating"] and link.kind == "ferrite":
+                row["version"] = f"Ferrite {link.version.get('ferrite', '')}"
+            elif row["communicating"]:
                 try:
                     async with self.http.get(link.base + "/api/session", timeout=aiohttp.ClientTimeout(total=3)) as r:
-                        row["version"] = (await r.json()).get("version", "")
+                        version = (await r.json()).get("version", "")
+                        row["version"] = f"HERC-SE {version}" if version else ""
                 except Exception:
                     pass
             return row
@@ -508,7 +406,10 @@ class HMC:
         """System Information for a CPC, from its SE."""
         user, _ = self.console.require(request, "system_info")
         link, cpc_name = self.link_for(request.match_info["cpc"])
-        return await self._relay(request, link.base + f"/api/cpcs/{cpc_name}/sysinfo", link.headers(user))
+        if link.kind == "ferrite":
+            status, data = await link.request("GET", f"/api/cpcs/{cpc_name}/sysinfo", user=user)
+            return web.json_response(data, status=status)
+        return await self._relay(request, link, f"/api/cpcs/{cpc_name}/sysinfo", user)
 
     async def cpc_forward(self, request):
         """CPC tasks on the SE that owns the CPC: reset profiles, the CPC's
@@ -563,6 +464,51 @@ class HMC:
             self.console.log_event(user, f"{request.method} {rest} on {cpc_name}")
         return web.json_response(data, status=status)
 
+    async def io_overview(self, request):
+        """I/O Subsystems (Hercules extension): the storage systems and tape
+        libraries of every CPC, from their SEs, one row per subsystem (by its
+        console's address) with the CPCs attached to it."""
+        user, roles = self.console.require(request)
+        if not (common.permits(roles, "storage_systems") or common.permits(roles, "tape_libraries")):
+            raise web.HTTPForbidden(text='{"error":"Your user ID is not authorized for this task"}', content_type="application/json")
+        jobs, notes = [], []
+        for link in self.links.values():
+            if not link.reachable:
+                notes.append(f"{link.d['name']}: no communication with its Support Element")
+                continue
+            if link.kind != "hercules":
+                notes.append(f"{link.d['name']}: a Ferrite Support Element has no storage systems or tape libraries")
+                continue
+            for cpc in link.cpcs:
+                for what in ("storage-systems", "tape-libraries"):
+                    jobs.append((cpc["name"], what, link.request("GET", f"/api/cpcs/{cpc['name']}/{what}", user=user)))
+        results = await asyncio.gather(*(j[2] for j in jobs), return_exceptions=True)
+        storage, tape = {}, {}
+        for (cpc, what, _), r in zip(jobs, results):
+            if isinstance(r, Exception) or r[0] != 200 or not isinstance(r[1], list):
+                if not isinstance(r, Exception) and r[0] == 403:
+                    continue
+                notes.append(f"{cpc}: its {what.replace('-', ' ')} could not be read")
+                continue
+            for x in r[1]:
+                if what == "storage-systems":
+                    row = storage.setdefault(x["url"], {"url": x["url"], "image_id": x.get("image_id"), "label": x.get("label"),
+                                                        "system_name": x.get("system_name"), "attached": []})
+                    row["image_id"] = row["image_id"] or x.get("image_id")
+                    row["attached"].append({"cpc": cpc, "name": x["name"], "connected": x["connected"], "error": x.get("error", ""),
+                                            "volumes": len(x.get("volumes") or []), "tunnels": x.get("tunnels", 0)})
+                else:
+                    row = tape.setdefault(x["url"], {"url": x["url"], "library": x.get("library"), "library_id": x.get("library_id"),
+                                                     "attached": [], "scratch": None, "volumes": x.get("volumes")})
+                    row["library"] = row["library"] or x.get("library")
+                    cats = x.get("categories") or {}
+                    if cats:
+                        row["scratch"] = sum(c.get("free", 0) for c in cats.values() if c.get("scratch"))
+                    row["attached"].append({"cpc": cpc, "name": x["name"], "connected": x["connected"], "error": x.get("error", ""),
+                                            "mounted": len(x.get("mounted") or [])})
+        return web.json_response({"storage": sorted(storage.values(), key=lambda r: r["url"]),
+                                  "tape": sorted(tape.values(), key=lambda r: r["url"]), "notes": notes})
+
     async def cpc_backup(self, request):
         """Backup Critical Data and Restore Critical Data of a CPC: the SE
         keeps the backups; downloads and uploads are streamed through."""
@@ -572,13 +518,13 @@ class HMC:
         path = f"/api/cpcs/{cpc_name}/" + ("restore" if restore else "backups" + request.match_info.get("rest", ""))
         if request.method != "GET":
             self.console.log_event(user, f"{request.method} {path.split('/', 4)[-1]} on {cpc_name}")
-        return await self._relay(request, link.base + path, link.headers(user))
+        return await self._relay(request, link, path, user)
 
     async def sioc(self, request):
         """System Input/Output Configuration Analyzer data for a CPC, from its SE."""
         user, _ = self.console.require(request, "sioc")
         link, cpc_name = self.link_for(request.match_info["cpc"])
-        return await self._relay(request, link.base + f"/api/cpcs/{cpc_name}/sioc", link.headers(user))
+        return await self._relay(request, link, f"/api/cpcs/{cpc_name}/sioc", user)
 
     async def media(self, request):
         """A CPC's media library, kept on its SE: list, upload, download,
@@ -596,7 +542,7 @@ class HMC:
             path += "/" + request.match_info["name"]
         if request.method in ("PUT", "POST", "DELETE"):
             self.console.log_event(user, f"{request.method} media {request.match_info.get('name', '')} on {cpc_name}")
-        return await self._relay(request, link.base + path, link.headers(user))
+        return await self._relay(request, link, path, user)
 
     async def media_ins(self, request):
         """The software (.ins files) on a media library file, for Load from
@@ -604,7 +550,7 @@ class HMC:
         user, _ = self.console.require(request, "load_media")
         link, cpc_name = self.link_for(request.match_info["cpc"])
         path = f"/api/cpcs/{cpc_name}/media/{request.match_info['name']}/ins"
-        return await self._relay(request, link.base + path, link.headers(user))
+        return await self._relay(request, link, path, user)
 
     async def _soo_ws(self, request, link, path, headers):
         ws = common.BrowserWebSocket(heartbeat=30)
@@ -633,7 +579,7 @@ class HMC:
         self.console.require(request)
         return web.json_response([
             {"id": d["id"], "name": d["name"], "url": d["url"], "cpc_name": d.get("cpc_name", ""),
-             "reachable": self.links[d["id"]].reachable if d["id"] in self.links else False,
+             "kind": d.get("kind", "hercules"), "reachable": self.links[d["id"]].reachable if d["id"] in self.links else False,
              "error": self.links[d["id"]].last_error if d["id"] in self.links else ""}
             for d in self.config.data["se_definitions"]])
 
@@ -642,10 +588,14 @@ class HMC:
         body = await request.json()
         url = str(body.get("url", "")).strip().rstrip("/")
         token = str(body.get("token", "")).strip()
-        if not re.match(r"^https?://[^\s/]+(:\d+)?$", url) or not token:
-            return web.json_response({"error": "Give the SE address as http://host:port and its API token"}, status=400)
+        if not re.match(r"^https?://[^\s/]+(:\d+)?$", url):
+            return web.json_response({"error": "Give the SE address as http://host:port"}, status=400)
+        kind = "ferrite" if await ferrite.detect(self.http, url) else "hercules"
+        if kind == "hercules" and not token:
+            return web.json_response({"error": "Give the API token of the Support Element, or check its address: "
+                                               "no Ferrite SE answered there"}, status=400)
         # Check the definition before saving it.
-        probe = SELink(self, {"id": "probe", "name": "", "url": url, "token": token})
+        probe = make_link(self, {"id": "probe", "name": "", "url": url, "token": token, "kind": kind})
         await probe.refresh()
         if not probe.reachable:
             return web.json_response({"error": f"Could not reach the Support Element at {url}: "
@@ -655,7 +605,7 @@ class HMC:
             if d["url"] == url:
                 return web.json_response({"error": "That Support Element is already defined"}, status=409)
         d = {"id": uuid.uuid4().hex[:8], "name": str(body.get("name") or cpc_name or url)[:16].upper(),
-             "url": url, "token": token, "cpc_name": cpc_name, "added": time.time()}
+             "url": url, "token": token, "kind": kind, "cpc_name": cpc_name, "added": time.time()}
         self.config.data["se_definitions"].append(d)
         self.config.save()
         self.start_link(d)
@@ -681,8 +631,10 @@ class HMC:
             return web.json_response({"error": "Give the SE address as http://host:port"}, status=400)
         if any(x["url"] == url and x is not d for x in self.config.data["se_definitions"]):
             return web.json_response({"error": "Another definition has that Support Element address"}, status=409)
+        kind = d.get("kind", "hercules")
         if url != d["url"] or token != d["token"]:
-            probe = SELink(self, {"id": "probe", "name": "", "url": url, "token": token})
+            kind = "ferrite" if await ferrite.detect(self.http, url) else "hercules"
+            probe = make_link(self, {"id": "probe", "name": "", "url": url, "token": token, "kind": kind})
             await probe.refresh()
             if not probe.reachable:
                 return web.json_response({"error": f"Could not reach the Support Element at {url}: "
@@ -694,7 +646,7 @@ class HMC:
         changes = [w for w, old, new in (("address", d["url"], url), ("API token", d["token"], token), ("name", d["name"], name)) if old != new]
         if not changes:
             return web.json_response({"ok": True, "changed": []})
-        d.update(url=url, token=token, name=name)
+        d.update(url=url, token=token, name=name, kind=kind)
         self.config.save()
         link = self.links.pop(d["id"], None)
         if link and link.task:
